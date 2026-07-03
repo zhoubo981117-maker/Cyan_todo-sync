@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#faf9f8" />
+    <meta name="theme-color" content="#f7faf8" />
     <title>随记代办同步</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
@@ -42,7 +42,7 @@
         <button id="btnApplyUpdate" class="btn btn-primary" type="button">更新页面</button>
       </section>
       <section id="authCard" class="card auth-card">
-        <div class="auth-wordmark">随记 · CRAFT</div>
+        <div class="auth-wordmark">随记 · Flow</div>
         <div class="card-title">登录</div>
         <div class="card-sub">用同一个账号在安卓和 Windows 登录，就能看到同一份清单。</div>
         <div class="form">
@@ -264,6 +264,14 @@
         </aside>
       </section>
     </main>
+
+    <a class="mobile-fab" href="#newTitle" aria-label="新增代办">新增</a>
+    <nav class="mobile-nav" aria-label="移动端主导航">
+      <a href="#todoList">待办</a>
+      <a href="#calendarGrid">日历</a>
+      <a href="#aiInput">收件箱</a>
+      <a href="#archivePanel">归档</a>
+    </nav>
 
     <dialog id="securityDialog" class="dialog">
       <form method="dialog" class="dialog-card">
