@@ -425,8 +425,8 @@ input:focus,select:focus,textarea:focus{border-color:#73bdc5;box-shadow:0 0 0 3p
 .calendar-day>strong{display:block;margin-top:8px;color:#334155;font-size:13px}
 .calendar-day.today{background:#e9f6ff;border-color:#9ed1f4;box-shadow:inset 0 0 0 1px #79bff0}
 
-.ai-drafts,.record-bulk,.daily-plan-result{display:grid;gap:10px}
-.ai-draft,.record-active,.daily-plan-result{
+.ai-drafts,.record-bulk,.daily-plan-result,.planning-result,.review-result{display:grid;gap:10px}
+.ai-draft,.record-active,.daily-plan-result,.planning-result,.review-result{
   padding:12px;
   border:1px solid var(--line);
   border-radius:var(--radius-sm);
@@ -450,7 +450,31 @@ input:focus,select:focus,textarea:focus{border-color:#73bdc5;box-shadow:0 0 0 3p
 .record-raw,.record-links{font-size:12px;color:#4f5d59}
 .record-tags{display:flex;gap:5px;flex-wrap:wrap;margin:8px 0}
 .daily-plan-panel .card-sub{margin:4px 0 10px}
+.natural-field textarea{min-height:72px}
+.planning-actions,.postpone-row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.planning-actions .btn{flex:1 1 118px}
+.postpone-row input,.postpone-row select{min-height:34px;flex:1 1 110px}
 .daily-plan-head{display:flex;justify-content:space-between;gap:8px;font-weight:800}
+.planning-head,.review-head{display:flex;justify-content:space-between;gap:8px;align-items:center;font-weight:850}
+.planning-head span,.review-head span{color:#66736f;font-size:12px}
+.planning-section{display:grid;gap:7px}
+.planning-section-title{display:flex;justify-content:space-between;color:#263330;font-size:13px;font-weight:820}
+.planning-section-title span{color:var(--primary)}
+.planning-item{
+  display:grid;
+  gap:2px;
+  padding:8px;
+  border-radius:var(--radius-sm);
+  background:#f6faf9;
+}
+.planning-item strong{font-size:13px}
+.planning-item span{color:#66736f;font-size:12px}
+.review-result p{margin:0;color:#40504c;font-size:13px}
+.review-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.review-metrics div{padding:8px;border-radius:var(--radius-sm);background:#f6faf9;text-align:center}
+.review-metrics strong{display:block;color:var(--primary-dark);font-size:18px}
+.review-metrics span{font-size:12px;color:#66736f}
+.review-result ul{margin:0;padding-left:18px;color:#40504c;font-size:13px}
 .daily-plan-summary,.daily-plan-item{font-size:13px;color:#4d5b57}
 .daily-plan-list{display:grid;gap:8px}
 .daily-plan-item{padding:8px;border-radius:var(--radius-sm);background:#f6faf9}

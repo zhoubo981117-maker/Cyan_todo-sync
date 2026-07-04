@@ -1345,6 +1345,201 @@ def call_xiaomi_daily_plan(todos: list[dict[str, Any]]) -> dict[str, Any]:
     return parse_daily_plan_from_text(content)
 
 
+def _parse_cn_date(value: str, fallback: Optional[datetime] = None) -> datetime:
+    raw = str(value or "").strip()
+    if raw:
+        try:
+            return datetime.fromisoformat(raw).astimezone(CN_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+        except ValueError:
+            pass
+    return _cn_now(fallback).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _parse_cn_due_at(date_value: str, time_value: str = "18:30") -> Optional[str]:
+    try:
+        hour_raw, minute_raw = str(time_value or "18:30").split(":", 1)
+        hour = max(0, min(23, int(hour_raw)))
+        minute = max(0, min(59, int(minute_raw)))
+        base = datetime.fromisoformat(str(date_value)).replace(tzinfo=CN_TZ)
+        return base.replace(hour=hour, minute=minute, second=0, microsecond=0).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_natural_todo_text(text: str, now: Optional[datetime] = None) -> dict[str, Any]:
+    raw = " ".join(str(text or "").strip().split())
+    if not raw:
+        raise ValueError("text required")
+    due_at = _extract_simple_relative_due(raw, now)
+    urgency = 1
+    if "非常紧急" in raw or "最高优先级" in raw or "很紧急" in raw:
+        urgency = 3
+    elif "紧急" in raw or "重要" in raw:
+        urgency = 2
+    elif "不急" in raw or "低优先级" in raw:
+        urgency = 0
+    reminder_minutes = 0 if "提醒" in raw else None
+    title = raw
+    title = re.sub(r"(今天|明天|后天|本周|下周)", "", title)
+    title = re.sub(r"(上午|早上|中午|下午|晚上)?\s*\d{1,2}\s*(?:(?:[:：]\s*\d{1,2})|[点时])?", "", title)
+    title = re.sub(r"(提醒我|提醒|记得|帮我|请我|请|非常紧急|很紧急|紧急|重要|最高优先级|低优先级|不急)", "", title)
+    title = re.sub(r"[，,。；;！!]", " ", title)
+    title = " ".join(title.split()).strip()
+    if not title:
+        title = raw[:120]
+    return {"title": title[:160], "note": raw, "urgency": urgency, "reminderMinutes": reminder_minutes, "dueAt": due_at}
+
+
+def _serialize_todo_basic(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "clientId": row["client_id"],
+        "title": row["title"],
+        "note": row["note"],
+        "urgency": int(row["urgency"]),
+        "repeatRule": row["repeat_rule"],
+        "reminderMinutes": row["reminder_minutes"],
+        "dueAt": row["due_at"],
+        "done": bool(row["done"]),
+        "doneAt": row["done_at"],
+        "archivedAt": row["archived_at"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+    }
+
+
+def create_natural_todo(conn: sqlite3.Connection, user_id: int, text: str) -> dict[str, Any]:
+    parsed = parse_natural_todo_text(text)
+    now = _utc_now_iso()
+    client_id = secrets.token_urlsafe(18)
+    cur = conn.execute(
+        """
+        INSERT INTO todos(owner_user_id, client_id, title, note, urgency, repeat_rule, reminder_minutes, due_at, done, done_at, deleted_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'none', ?, ?, 0, NULL, NULL, ?, ?)
+        """,
+        (user_id, client_id, parsed["title"], parsed["note"], parsed["urgency"], parsed["reminderMinutes"], parsed["dueAt"], now, now),
+    )
+    row = conn.execute(
+        """
+        SELECT id, client_id, title, note, urgency, repeat_rule, reminder_minutes, due_at, done, done_at, archived_at, created_at, updated_at
+        FROM todos
+        WHERE id = ?
+        """,
+        (int(cur.lastrowid),),
+    ).fetchone()
+    return _serialize_todo_basic(row)
+
+
+def planning_overview(conn: sqlite3.Connection, user_id: int, today_value: str = "") -> dict[str, Any]:
+    today = _parse_cn_date(today_value)
+    tomorrow = today + timedelta(days=1)
+    week_start = today - timedelta(days=today.weekday())
+    week_end = week_start + timedelta(days=7)
+    rows = conn.execute(
+        """
+        SELECT id, client_id, title, note, urgency, repeat_rule, reminder_minutes, due_at, done, done_at, archived_at, created_at, updated_at
+        FROM todos
+        WHERE owner_user_id = ?
+          AND done = 0
+          AND deleted_at IS NULL
+          AND archived_at IS NULL
+        ORDER BY
+          CASE WHEN due_at IS NULL THEN 1 ELSE 0 END ASC,
+          due_at ASC,
+          urgency DESC,
+          updated_at DESC
+        """,
+        (user_id,),
+    ).fetchall()
+    today_items = []
+    week_items = []
+    overdue_items = []
+    for row in rows:
+        item = _serialize_todo_basic(row)
+        due = item["dueAt"]
+        if not due:
+            continue
+        try:
+            due_dt = datetime.fromisoformat(str(due).replace("Z", "+00:00")).astimezone(CN_TZ)
+        except ValueError:
+            continue
+        if due_dt < today:
+            overdue_items.append(item)
+        if today <= due_dt < tomorrow:
+            today_items.append(item)
+        if week_start <= due_dt < week_end:
+            week_items.append(item)
+    return {
+        "date": today.date().isoformat(),
+        "weekStart": week_start.date().isoformat(),
+        "weekEnd": (week_end - timedelta(days=1)).date().isoformat(),
+        "today": today_items,
+        "week": week_items,
+        "overdue": overdue_items,
+        "counts": {"today": len(today_items), "week": len(week_items), "overdue": len(overdue_items)},
+    }
+
+
+def review_summary(conn: sqlite3.Connection, user_id: int, days: int = 7, today_value: str = "") -> dict[str, Any]:
+    days = max(1, min(90, int(days or 7)))
+    today = _parse_cn_date(today_value)
+    since = today - timedelta(days=days - 1)
+    rows = conn.execute(
+        """
+        SELECT id, title, urgency, due_at, done, done_at, deleted_at, archived_at
+        FROM todos
+        WHERE owner_user_id = ? AND deleted_at IS NULL
+        """,
+        (user_id,),
+    ).fetchall()
+    completed = 0
+    active = 0
+    overdue = 0
+    high_priority = 0
+    for row in rows:
+        done = bool(row["done"])
+        if done:
+            done_at = row["done_at"] or row["archived_at"]
+            try:
+                done_dt = datetime.fromisoformat(str(done_at).replace("Z", "+00:00")).astimezone(CN_TZ)
+            except (TypeError, ValueError):
+                done_dt = None
+            if done_dt and since <= done_dt < today + timedelta(days=1):
+                completed += 1
+        else:
+            active += 1
+            if int(row["urgency"] or 0) >= 2:
+                high_priority += 1
+            due = row["due_at"]
+            if due:
+                try:
+                    due_dt = datetime.fromisoformat(str(due).replace("Z", "+00:00")).astimezone(CN_TZ)
+                    if due_dt < today:
+                        overdue += 1
+                except ValueError:
+                    pass
+    recommendations = []
+    if overdue:
+        recommendations.append(f"先处理 {overdue} 个逾期任务，或批量延期到新的可执行日期。")
+    if high_priority:
+        recommendations.append(f"今天优先安排 {high_priority} 个高优先级任务。")
+    if not recommendations:
+        recommendations.append("当前节奏稳定，可以从本周任务中挑选 1-3 个推进。")
+    summary = f"最近 {days} 天完成 {completed} 个任务，当前活跃 {active} 个，其中逾期 {overdue} 个。"
+    return {
+        "rangeDays": days,
+        "date": today.date().isoformat(),
+        "summary": summary,
+        "metrics": {
+            "completed": completed,
+            "active": active,
+            "overdue": overdue,
+            "highPriority": high_priority,
+        },
+        "recommendations": recommendations,
+    }
+
+
 def parse_json_body(handler: BaseHTTPRequestHandler) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     try:
         length = int(handler.headers.get("Content-Length", "0"))
@@ -2127,6 +2322,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(*json_ok({"plan": plan, "todoCount": len(todos)}))
                 return
 
+            if method == "GET" and path == "/api/planning/overview":
+                today_value = _clean_ai_string((query.get("today") or [""])[0], 20)
+                self._send_json(*json_ok(planning_overview(DB, user.id, today_value)))
+                return
+
+            if method == "GET" and path == "/api/review/summary":
+                try:
+                    days = int((query.get("days") or ["7"])[0] or 7)
+                except ValueError:
+                    self._send_json(*json_error(400, "invalid days"))
+                    return
+                today_value = _clean_ai_string((query.get("today") or [""])[0], 20)
+                self._send_json(*json_ok(review_summary(DB, user.id, days, today_value)))
+                return
+
             if method == "GET" and path == "/api/todos/archive":
                 filters = [
                     "t.owner_user_id = ?",
@@ -2325,6 +2535,59 @@ class Handler(BaseHTTPRequestHandler):
                         }
                     )
                 self._send_json(*json_ok({"todos": todos, "stats": _todo_stats(DB, user.id)}))
+                return
+
+            if method == "POST" and path == "/api/todos/natural":
+                body, err = parse_json_body(self)
+                if err:
+                    self._send_json(*json_error(400, err))
+                    return
+                text = str(body.get("text", "")).strip()
+                try:
+                    todo = create_natural_todo(DB, user.id, text)
+                except ValueError as exc:
+                    self._send_json(*json_error(400, str(exc)))
+                    return
+                self._send_json(*json_ok({"todo": todo, "stats": _todo_stats(DB, user.id)}))
+                return
+
+            if method == "POST" and path == "/api/todos/bulk-postpone":
+                body, err = parse_json_body(self)
+                if err:
+                    self._send_json(*json_error(400, err))
+                    return
+                ids_raw = body.get("ids")
+                if not isinstance(ids_raw, list) or not ids_raw:
+                    self._send_json(*json_error(400, "ids required"))
+                    return
+                ids = []
+                for value in ids_raw[:200]:
+                    try:
+                        ids.append(int(value))
+                    except (TypeError, ValueError):
+                        continue
+                if not ids:
+                    self._send_json(*json_error(400, "ids required"))
+                    return
+                due_at = _parse_cn_due_at(str(body.get("date", "")).strip(), str(body.get("time", "18:30")).strip() or "18:30")
+                if not due_at:
+                    self._send_json(*json_error(400, "invalid date"))
+                    return
+                qmarks = ",".join("?" for _ in ids)
+                now = _utc_now_iso()
+                cur = DB.execute(
+                    f"""
+                    UPDATE todos
+                    SET due_at = ?, updated_at = ?
+                    WHERE owner_user_id = ?
+                      AND id IN ({qmarks})
+                      AND done = 0
+                      AND deleted_at IS NULL
+                      AND archived_at IS NULL
+                    """,
+                    (due_at, now, user.id, *ids),
+                )
+                self._send_json(*json_ok({"updated": cur.rowcount, "dueAt": due_at, "updatedAt": now}))
                 return
 
             if method == "POST" and path == "/api/todos":

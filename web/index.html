@@ -160,6 +160,14 @@
           <aside class="side-pane">
           <section class="panel composer compact-panel">
             <div class="panel-title">快速新增</div>
+            <label class="field natural-field">
+              <span>自然语言</span>
+              <textarea id="naturalInput" rows="3" placeholder="例如：明天下午 3 点提醒我交报告，非常紧急"></textarea>
+            </label>
+            <div class="row">
+              <button id="btnNaturalAdd" class="btn btn-secondary" type="button">智能添加</button>
+              <div id="naturalMsg" class="msg"></div>
+            </div>
             <label class="field">
               <span>任务</span>
               <input id="newTitle" type="text" placeholder="输入任务标题，回车即可创建" />
@@ -311,13 +319,27 @@
             <div id="recordList" class="record-list"></div>
           </section>
           <section class="panel daily-plan-panel">
-            <div class="panel-title">归档中心</div>
-            <div class="card-sub">根据未完成任务生成今天的执行建议，暂不自动创建新任务。</div>
-            <div class="row">
+            <div class="panel-title">计划与复盘</div>
+            <div class="card-sub">查看今日、本周、过期任务，必要时批量延期，并生成最近 7 天复盘。</div>
+            <div class="planning-actions">
               <button id="btnToggleArchive" class="btn btn-secondary" type="button">进入归档</button>
-              <button id="btnDailyPlan" class="btn btn-secondary" type="button">生成今日计划</button>
-              <div id="dailyPlanMsg" class="msg"></div>
+              <button id="btnPlanningOverview" class="btn btn-secondary" type="button">刷新计划</button>
+              <button id="btnDailyPlan" class="btn btn-secondary" type="button">AI 今日计划</button>
+              <button id="btnReviewSummary" class="btn btn-secondary" type="button">生成复盘</button>
             </div>
+            <div class="postpone-row">
+              <input id="postponeDate" type="date" />
+              <select id="postponeTime">
+                <option value="09:00">09:00</option>
+                <option value="18:30" selected>18:30</option>
+                <option value="21:00">21:00</option>
+              </select>
+              <button id="btnPostponeOverdue" class="btn btn-ghost btn-mini" type="button">过期批量延期</button>
+            </div>
+            <div id="planningMsg" class="msg"></div>
+            <div id="planningResult" class="planning-result hidden"></div>
+            <div id="reviewResult" class="review-result hidden"></div>
+            <div id="dailyPlanMsg" class="msg"></div>
             <div id="dailyPlanResult" class="daily-plan-result hidden"></div>
           </section>
           <section class="panel notification-panel">

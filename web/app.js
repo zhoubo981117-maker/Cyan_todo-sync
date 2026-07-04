@@ -81,6 +81,18 @@ const API = {
   dailyPlan() {
     return this.request("/api/ai/daily-plan", { method: "POST", body: JSON.stringify({}) });
   },
+  naturalTodo(text) {
+    return this.request("/api/todos/natural", { method: "POST", body: JSON.stringify({ text }) });
+  },
+  planningOverview() {
+    return this.request("/api/planning/overview", { method: "GET" });
+  },
+  bulkPostpone(ids, date, time) {
+    return this.request("/api/todos/bulk-postpone", { method: "POST", body: JSON.stringify({ ids, date, time }) });
+  },
+  reviewSummary(days = 7) {
+    return this.request(`/api/review/summary?days=${encodeURIComponent(String(days))}`, { method: "GET" });
+  },
   listTodos() {
     return this.request("/api/todos", { method: "GET" });
   },
@@ -174,6 +186,9 @@ const els = {
   btnConfirmForgotReset: document.getElementById("btnConfirmForgotReset"),
   forgotMsg: document.getElementById("forgotMsg"),
   newTitle: document.getElementById("newTitle"),
+  naturalInput: document.getElementById("naturalInput"),
+  btnNaturalAdd: document.getElementById("btnNaturalAdd"),
+  naturalMsg: document.getElementById("naturalMsg"),
   newNote: document.getElementById("newNote"),
   newUrgency: document.getElementById("newUrgency"),
   newRepeatRule: document.getElementById("newRepeatRule"),
@@ -213,6 +228,14 @@ const els = {
   btnRecordBulkDelete: document.getElementById("btnRecordBulkDelete"),
   recordBulkMsg: document.getElementById("recordBulkMsg"),
   btnDailyPlan: document.getElementById("btnDailyPlan"),
+  btnPlanningOverview: document.getElementById("btnPlanningOverview"),
+  btnPostponeOverdue: document.getElementById("btnPostponeOverdue"),
+  postponeDate: document.getElementById("postponeDate"),
+  postponeTime: document.getElementById("postponeTime"),
+  btnReviewSummary: document.getElementById("btnReviewSummary"),
+  planningMsg: document.getElementById("planningMsg"),
+  planningResult: document.getElementById("planningResult"),
+  reviewResult: document.getElementById("reviewResult"),
   dailyPlanMsg: document.getElementById("dailyPlanMsg"),
   dailyPlanResult: document.getElementById("dailyPlanResult"),
   todoList: document.getElementById("todoList"),
@@ -234,6 +257,7 @@ const selectedRecordIds = new Set();
 const notifiedTodoIds = new Set();
 let reminderTimer = null;
 let calendarExpanded = false;
+let currentOverdueIds = [];
 let resetCooldownTimer = null;
 
 function setMsg(el, s, kind = "info") {
@@ -646,6 +670,7 @@ async function refresh() {
   renderTodos();
   if (!els.archivePanel.classList.contains("hidden")) await refreshArchive();
   renderCalendar();
+  await refreshPlanningOverview();
   await refreshRecords();
   scheduleReminderCheck();
   setMsg(els.appMsg, `已同步：${new Date().toLocaleTimeString()}`);
@@ -1280,6 +1305,95 @@ function renderDailyPlan(plan, todoCount) {
   els.dailyPlanResult.appendChild(list);
 }
 
+function renderPlanningSection(title, items) {
+  const section = document.createElement("section");
+  section.className = "planning-section";
+  const list = Array.isArray(items) ? items : [];
+  section.innerHTML = `<div class="planning-section-title">${escapeHtml(title)} <span>${list.length}</span></div>`;
+  if (!list.length) {
+    const empty = document.createElement("div");
+    empty.className = "msg";
+    empty.textContent = "暂无任务";
+    section.appendChild(empty);
+    return section;
+  }
+  for (const todo of list.slice(0, 8)) {
+    const item = document.createElement("div");
+    item.className = "planning-item";
+    item.innerHTML = `
+      <strong>${escapeHtml(todo.title || "未命名任务")}</strong>
+      <span>${todo.dueAt ? escapeHtml(fmtDue(todo.dueAt)) : "无时间"} · ${escapeHtml(urgencyLabel(todo.urgency))}</span>
+    `;
+    section.appendChild(item);
+  }
+  return section;
+}
+
+function renderPlanningOverview(data) {
+  currentOverdueIds = (data.overdue || []).map((todo) => todo.id).filter(Boolean);
+  els.planningResult.classList.remove("hidden");
+  els.planningResult.innerHTML = "";
+  const head = document.createElement("div");
+  head.className = "planning-head";
+  head.innerHTML = `
+    <strong>${escapeHtml(data.date || "今日计划")}</strong>
+    <span>今日 ${data.counts?.today || 0} · 本周 ${data.counts?.week || 0} · 过期 ${data.counts?.overdue || 0}</span>
+  `;
+  els.planningResult.appendChild(head);
+  els.planningResult.appendChild(renderPlanningSection("今天", data.today || []));
+  els.planningResult.appendChild(renderPlanningSection("本周", data.week || []));
+  els.planningResult.appendChild(renderPlanningSection("过期", data.overdue || []));
+}
+
+async function refreshPlanningOverview() {
+  if (!els.btnPlanningOverview) return;
+  els.btnPlanningOverview.disabled = true;
+  setMsg(els.planningMsg, "正在加载计划...");
+  try {
+    const data = await API.planningOverview();
+    renderPlanningOverview(data);
+    setMsg(els.planningMsg, "计划已更新");
+  } catch (e) {
+    setMsg(els.planningMsg, e.message, "error");
+  } finally {
+    els.btnPlanningOverview.disabled = false;
+  }
+}
+
+function renderReviewSummary(data) {
+  els.reviewResult.classList.remove("hidden");
+  const metrics = data.metrics || {};
+  const recommendations = Array.isArray(data.recommendations) ? data.recommendations : [];
+  els.reviewResult.innerHTML = `
+    <div class="review-head">
+      <strong>最近 ${escapeHtml(String(data.rangeDays || 7))} 天复盘</strong>
+      <span>${escapeHtml(data.date || "")}</span>
+    </div>
+    <p>${escapeHtml(data.summary || "暂无复盘")}</p>
+    <div class="review-metrics">
+      <div><strong>${metrics.completed || 0}</strong><span>完成</span></div>
+      <div><strong>${metrics.active || 0}</strong><span>活跃</span></div>
+      <div><strong>${metrics.overdue || 0}</strong><span>逾期</span></div>
+      <div><strong>${metrics.highPriority || 0}</strong><span>高优先级</span></div>
+    </div>
+    <ul>${recommendations.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
+  `;
+}
+
+async function generateReviewSummary() {
+  els.btnReviewSummary.disabled = true;
+  setMsg(els.planningMsg, "正在生成复盘...");
+  try {
+    const data = await API.reviewSummary(7);
+    renderReviewSummary(data);
+    setMsg(els.planningMsg, "复盘已生成");
+  } catch (e) {
+    setMsg(els.planningMsg, e.message, "error");
+  } finally {
+    els.btnReviewSummary.disabled = false;
+  }
+}
+
 async function generateDailyPlan() {
   els.btnDailyPlan.disabled = true;
   setMsg(els.dailyPlanMsg, "AI 正在整理今日计划...");
@@ -1291,6 +1405,48 @@ async function generateDailyPlan() {
     setMsg(els.dailyPlanMsg, e.message, "error");
   } finally {
     els.btnDailyPlan.disabled = false;
+  }
+}
+
+async function addNaturalTodo() {
+  const text = (els.naturalInput.value || "").trim();
+  if (!text) {
+    setMsg(els.naturalMsg, "请输入自然语言任务", "error");
+    return;
+  }
+  els.btnNaturalAdd.disabled = true;
+  setMsg(els.naturalMsg, "正在识别...");
+  try {
+    const data = await API.naturalTodo(text);
+    els.naturalInput.value = "";
+    setMsg(els.naturalMsg, `已添加：${data.todo?.title || "任务"}`);
+    await refresh();
+    await refreshPlanningOverview();
+  } catch (e) {
+    setMsg(els.naturalMsg, e.message, "error");
+  } finally {
+    els.btnNaturalAdd.disabled = false;
+  }
+}
+
+async function postponeOverdueTasks() {
+  if (!currentOverdueIds.length) {
+    setMsg(els.planningMsg, "当前没有过期任务", "error");
+    return;
+  }
+  const date = els.postponeDate.value || dateToInputValue(new Date(Date.now() + 24 * 60 * 60 * 1000));
+  const time = els.postponeTime.value || "18:30";
+  els.btnPostponeOverdue.disabled = true;
+  setMsg(els.planningMsg, "正在延期过期任务...");
+  try {
+    const data = await API.bulkPostpone(currentOverdueIds, date, time);
+    setMsg(els.planningMsg, `已延期 ${data.updated || 0} 个任务`);
+    await refresh();
+    await refreshPlanningOverview();
+  } catch (e) {
+    setMsg(els.planningMsg, e.message, "error");
+  } finally {
+    els.btnPostponeOverdue.disabled = false;
   }
 }
 
@@ -1479,6 +1635,15 @@ els.recordSelectAll.addEventListener("change", () => {
 });
 els.btnRecordBulkDelete.addEventListener("click", () => bulkDeleteRecords());
 els.btnDailyPlan.addEventListener("click", () => generateDailyPlan());
+els.btnNaturalAdd.addEventListener("click", () => addNaturalTodo());
+els.naturalInput.addEventListener("keydown", (ev) => {
+  if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+    addNaturalTodo();
+  }
+});
+els.btnPlanningOverview.addEventListener("click", () => refreshPlanningOverview());
+els.btnPostponeOverdue.addEventListener("click", () => postponeOverdueTasks());
+els.btnReviewSummary.addEventListener("click", () => generateReviewSummary());
 
 els.btnAddTodo.addEventListener("click", async () => {
   setMsg(els.appMsg, "");
