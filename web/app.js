@@ -135,6 +135,17 @@ const els = {
   whoami: document.getElementById("whoami"),
   taskStats: document.getElementById("taskStats"),
   versionInfo: document.getElementById("versionInfo"),
+  sidebarInboxCount: document.getElementById("sidebarInboxCount"),
+  filterAllCount: document.getElementById("filterAllCount"),
+  filterTodayCount: document.getElementById("filterTodayCount"),
+  filterUrgentCount: document.getElementById("filterUrgentCount"),
+  filterNormalCount: document.getElementById("filterNormalCount"),
+  mobileTodayDate: document.getElementById("mobileTodayDate"),
+  mobileActiveCount: document.getElementById("mobileActiveCount"),
+  mobileUrgentCount: document.getElementById("mobileUrgentCount"),
+  mobileDueTodayCount: document.getElementById("mobileDueTodayCount"),
+  mobileDoneCount: document.getElementById("mobileDoneCount"),
+  taskDetail: document.getElementById("taskDetail"),
   calendarMonth: document.getElementById("calendarMonth"),
   calendarGrid: document.getElementById("calendarGrid"),
   btnToggleCalendar: document.getElementById("btnToggleCalendar"),
@@ -217,6 +228,7 @@ let archivedTodos = [];
 let aiDrafts = [];
 let currentRecords = [];
 let activeRecord = null;
+let selectedTodoId = null;
 const openTodoIds = new Set();
 const selectedRecordIds = new Set();
 const notifiedTodoIds = new Set();
@@ -323,6 +335,25 @@ function fmtDue(dueAt) {
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   return `${y}-${m}-${day} ${hh}:${mm}`;
+}
+
+function fmtDueBadge(dueAt) {
+  if (!dueAt) return "";
+  const due = new Date(dueAt);
+  if (Number.isNaN(due.getTime())) return String(dueAt);
+  const today = new Date();
+  const start = new Date(today);
+  start.setHours(0, 0, 0, 0);
+  const target = new Date(due);
+  target.setHours(0, 0, 0, 0);
+  const diffDays = Math.round((target - start) / 86400000);
+  const time = `${String(due.getHours()).padStart(2, "0")}:${String(due.getMinutes()).padStart(2, "0")}`;
+  if (diffDays === 0) return `今天 ${time}`;
+  if (diffDays === 1) return `明天 ${time}`;
+  if (diffDays === 2) return `后天 ${time}`;
+  const weekday = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][due.getDay()];
+  if (diffDays > 0 && diffDays < 7) return `${weekday} ${time}`;
+  return `${due.getMonth() + 1}/${due.getDate()} ${time}`;
 }
 
 function dateToInputValue(d) {
@@ -624,9 +655,69 @@ function updateTaskStats() {
   els.taskStats.textContent = `活跃 ${todoStats.active || 0} · 已完成 ${todoStats.archived || 0} · 总计 ${todoStats.total || 0}`;
 }
 
+function isDueToday(todo) {
+  if (!todo.dueAt) return false;
+  const due = new Date(todo.dueAt);
+  if (Number.isNaN(due.getTime())) return false;
+  return dateToInputValue(due) === dateToInputValue(new Date());
+}
+
+function updateOverviewStats() {
+  const activeTodos = currentTodos.filter((todo) => !todo.done);
+  const urgentTodos = activeTodos.filter((todo) => Number(todo.urgency || 0) >= 2);
+  const normalTodos = activeTodos.filter((todo) => Number(todo.urgency || 0) <= 1);
+  const dueToday = activeTodos.filter(isDueToday);
+  const today = new Date();
+  const weekday = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"][today.getDay()];
+  if (els.filterAllCount) els.filterAllCount.textContent = String(activeTodos.length);
+  if (els.filterTodayCount) els.filterTodayCount.textContent = String(dueToday.length);
+  if (els.filterUrgentCount) els.filterUrgentCount.textContent = String(urgentTodos.length);
+  if (els.filterNormalCount) els.filterNormalCount.textContent = String(normalTodos.length);
+  if (els.mobileTodayDate) els.mobileTodayDate.textContent = `${today.getMonth() + 1}月${today.getDate()}日 · ${weekday}`;
+  if (els.mobileActiveCount) els.mobileActiveCount.textContent = String(activeTodos.length);
+  if (els.mobileUrgentCount) els.mobileUrgentCount.textContent = String(urgentTodos.length);
+  if (els.mobileDueTodayCount) els.mobileDueTodayCount.textContent = String(dueToday.length);
+  if (els.mobileDoneCount) els.mobileDoneCount.textContent = String(todoStats.archived || 0);
+}
+
+function renderTaskDetail(todo) {
+  if (!els.taskDetail) return;
+  if (!todo) {
+    els.taskDetail.innerHTML = `
+      <strong>未选择任务</strong>
+      <span>在左侧选择一个任务查看详情</span>
+      <dl>
+        <div><dt>到期时间</dt><dd>—</dd></div>
+        <div><dt>提醒</dt><dd>未设置</dd></div>
+        <div><dt>标签</dt><dd>未设置</dd></div>
+        <div><dt>子任务进度</dt><dd>—</dd></div>
+        <div><dt>备注</dt><dd>—</dd></div>
+      </dl>
+    `;
+    return;
+  }
+  const subs = Array.isArray(todo.subtasks) ? todo.subtasks : [];
+  const doneSubs = subs.filter((subtask) => subtask.done).length;
+  const urgency = urgencyLabel(Number(todo.urgency || 0));
+  const repeat = repeatLabel(todo.repeatRule);
+  const reminder = reminderLabel(todo.reminderMinutes);
+  els.taskDetail.innerHTML = `
+    <strong>${escapeHtml(todo.title)}</strong>
+    <span>${escapeHtml(todo.note || "暂无备注")}</span>
+    <dl>
+      <div><dt>到期时间</dt><dd>${todo.dueAt ? escapeHtml(fmtDue(todo.dueAt)) : "—"}</dd></div>
+      <div><dt>提醒</dt><dd>${escapeHtml(reminder || "未设置")}</dd></div>
+      <div><dt>标签</dt><dd>${escapeHtml([urgency, repeat].filter(Boolean).join(" · ") || "未设置")}</dd></div>
+      <div><dt>子任务进度</dt><dd>${doneSubs}/${subs.length}</dd></div>
+      <div><dt>备注</dt><dd>${escapeHtml(todo.note || "—")}</dd></div>
+    </dl>
+  `;
+}
+
 function renderTodos() {
   els.todoList.innerHTML = "";
   updateTaskStats();
+  updateOverviewStats();
 
   if (!currentTodos.length) {
     const empty = document.createElement("div");
@@ -639,6 +730,7 @@ function renderTodos() {
   for (const t of currentTodos) {
     const node = els.todoTpl.content.firstElementChild.cloneNode(true);
     node.dataset.todoId = String(t.id);
+    if (selectedTodoId === t.id) node.classList.add("selected");
 
     const doneBox = node.querySelector(".todo-done");
     const titleBtn = node.querySelector(".todo-title");
@@ -670,7 +762,7 @@ function renderTodos() {
     }
 
     if (t.dueAt) {
-      due.textContent = `截止：${fmtDue(t.dueAt)}`;
+      due.textContent = fmtDueBadge(t.dueAt);
       due.classList.remove("hidden");
     }
 
@@ -684,9 +776,12 @@ function renderTodos() {
 
     if (openTodoIds.has(t.id)) subtasksWrap.classList.remove("hidden");
     titleBtn.addEventListener("click", () => {
+      selectedTodoId = t.id;
+      renderTaskDetail(t);
       if (openTodoIds.has(t.id)) openTodoIds.delete(t.id);
       else openTodoIds.add(t.id);
       subtasksWrap.classList.toggle("hidden");
+      renderTodos();
     });
 
     doneBox.addEventListener("change", async () => {
@@ -766,6 +861,8 @@ function renderTodos() {
 
     els.todoList.appendChild(node);
   }
+  if (!selectedTodoId && currentTodos.length) selectedTodoId = currentTodos[0].id;
+  renderTaskDetail(currentTodos.find((todo) => todo.id === selectedTodoId) || currentTodos[0] || null);
 }
 
 function archiveFilters() {
@@ -934,6 +1031,7 @@ function renderActiveRecord() {
 
 function renderRecords() {
   els.recordList.innerHTML = "";
+  if (els.sidebarInboxCount) els.sidebarInboxCount.textContent = String(currentRecords.length);
   els.recordSelectAll.checked = currentRecords.length > 0 && currentRecords.every((record) => selectedRecordIds.has(record.id));
   if (!currentRecords.length) {
     const empty = document.createElement("div");

@@ -42,7 +42,7 @@
         <button id="btnApplyUpdate" class="btn btn-primary" type="button">更新页面</button>
       </section>
       <section id="authCard" class="card auth-card">
-        <div class="auth-wordmark">随记 · Flow</div>
+        <div class="auth-wordmark">随记代办同步</div>
         <div class="card-title">登录</div>
         <div class="card-sub">用同一个账号在安卓和 Windows 登录，就能看到同一份清单。</div>
         <div class="form">
@@ -64,17 +64,60 @@
       </section>
 
       <section id="appCard" class="app-shell hidden">
-        <section class="task-pane">
-          <div class="pane-head">
-            <div>
-              <div class="card-title">活跃待办</div>
-              <div class="card-sub">未完成任务会保留在这里，完成后自动进入当前账号归档。</div>
+        <div class="workbench">
+          <aside class="desktop-sidebar" aria-label="桌面主导航">
+            <nav class="side-menu">
+              <a class="side-link active" href="#todoList"><span>▣</span>活跃待办</a>
+              <a class="side-link" href="#todayOverview"><span>▢</span>今天</a>
+              <a class="side-link" href="#calendarGrid"><span>□</span>本周</a>
+              <a class="side-link" href="#aiInput"><span>◇</span>随记收件箱 <em id="sidebarInboxCount">0</em></a>
+              <a class="side-link" href="#archivePanel"><span>▤</span>归档中心</a>
+            </nav>
+            <nav class="side-menu side-menu-secondary">
+              <a class="side-link" href="#archivePanel"><span>⌑</span>标签</a>
+              <a class="side-link" href="#recordList"><span>◎</span>智能视图</a>
+            </nav>
+            <nav class="side-menu side-menu-bottom">
+              <a class="side-link" href="#securityDialog"><span>⚙</span>设置</a>
+              <a class="side-link" href="#btnRefresh"><span>⌘</span>键盘快捷键</a>
+              <a class="side-link" href="#btnEnableNotifications"><span>?</span>帮助与反馈</a>
+            </nav>
+          </aside>
+
+          <section class="task-pane">
+            <section id="todayOverview" class="mobile-overview" aria-label="今日概览">
+              <div class="mobile-overview-head">
+                <div>
+                  <div class="sun-mark">☼</div>
+                  <strong>今天</strong>
+                  <span id="mobileTodayDate">7月4日 · 星期六</span>
+                </div>
+                <a class="btn btn-secondary btn-mini" href="#calendarGrid">查看日历</a>
+              </div>
+              <div class="mobile-stat-grid">
+                <div><strong id="mobileActiveCount">0</strong><span>活跃待办</span></div>
+                <div><strong id="mobileUrgentCount">0</strong><span>紧急</span></div>
+                <div><strong id="mobileDueTodayCount">0</strong><span>今天到期</span></div>
+                <div><strong id="mobileDoneCount">0</strong><span>已完成</span></div>
+              </div>
+            </section>
+
+            <div class="pane-head">
+              <div>
+                <div class="card-title">活跃待办</div>
+                <div class="card-sub">未完成任务会保留在这里，完成后自动进入当前账号归档。</div>
+              </div>
+              <button class="icon-button" type="button" aria-label="更多">···</button>
             </div>
-            <div class="pane-actions">
-              <button id="btnToggleArchive" class="btn btn-secondary btn-mini" type="button">归档中心</button>
+            <div class="task-filters" aria-label="任务筛选">
+              <button class="filter-pill active" type="button">全部 <span id="filterAllCount">0</span></button>
+              <button class="filter-pill" type="button">仅今天到期 <span id="filterTodayCount">0</span></button>
+              <button class="filter-pill" type="button">紧急 <span id="filterUrgentCount">0</span></button>
+              <button class="filter-pill" type="button">普通 <span id="filterNormalCount">0</span></button>
+              <div class="task-sort">按到期时间⌄</div>
             </div>
-          </div>
-          <div id="todoList" class="todos"></div>
+            <div id="todoList" class="todos"></div>
+            <button class="inline-add" type="button" onclick="document.getElementById('newTitle').focus()">＋ 新增任务</button>
           <section id="archivePanel" class="archive-panel hidden">
             <div class="panel-head">
               <div>
@@ -102,7 +145,7 @@
           <section class="calendar-panel">
             <div class="panel-head">
               <div>
-                <div class="panel-title">日历视图</div>
+                <div class="panel-title">本周</div>
                 <div class="card-sub">默认显示本周，展开后查看最近一个月。</div>
               </div>
               <div class="calendar-actions">
@@ -112,38 +155,45 @@
             </div>
             <div id="calendarGrid" class="calendar-grid"></div>
           </section>
-        </section>
+          </section>
 
-        <aside class="side-pane">
-          <section class="panel composer">
-            <div class="panel-title">新增代办</div>
+          <aside class="side-pane">
+          <section class="panel composer compact-panel">
+            <div class="panel-title">快速新增</div>
             <label class="field">
               <span>任务</span>
-              <input id="newTitle" type="text" placeholder="比如：完成方案评审" />
+              <input id="newTitle" type="text" placeholder="输入任务标题，回车即可创建" />
             </label>
-            <label class="field">
+            <div class="quick-row">
+              <button class="quick-chip due-preset" data-offset="0" type="button">今天</button>
+              <button class="quick-chip" type="button" onclick="document.getElementById('newReminder').focus()">提醒</button>
+              <button class="quick-chip" type="button" onclick="document.getElementById('newUrgency').focus()">标签</button>
+            </div>
+            <label class="field side-hidden-field">
               <span>备注</span>
               <input id="newNote" type="text" placeholder="可选" />
             </label>
-            <label class="field">
-              <span>优先级</span>
-              <select id="newUrgency">
-                <option value="0">不急</option>
-                <option value="1" selected>普通</option>
-                <option value="2">紧急</option>
-                <option value="3">非常紧急</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>重复</span>
-              <select id="newRepeatRule">
-                <option value="none" selected>不重复</option>
-                <option value="daily">每天</option>
-                <option value="weekly">每周</option>
-                <option value="monthly">每月</option>
-              </select>
-            </label>
-            <label class="field">
+            <div class="side-control-grid">
+              <label class="field">
+                <span>优先级</span>
+                <select id="newUrgency">
+                  <option value="0">不急</option>
+                  <option value="1" selected>普通</option>
+                  <option value="2">紧急</option>
+                  <option value="3">非常紧急</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>重复</span>
+                <select id="newRepeatRule">
+                  <option value="none" selected>不重复</option>
+                  <option value="daily">每天</option>
+                  <option value="weekly">每周</option>
+                  <option value="monthly">每月</option>
+                </select>
+              </label>
+            </div>
+            <label class="field side-hidden-field">
               <span>提醒</span>
               <select id="newReminder">
                 <option value="none" selected>不提醒</option>
@@ -181,11 +231,27 @@
               </div>
             </div>
             <div class="row">
-              <button id="btnAddTodo" class="btn btn-primary">添加</button>
+              <button id="btnAddTodo" class="btn btn-primary">添加任务</button>
               <div id="appMsg" class="msg"></div>
             </div>
           </section>
-          <section class="panel ai-panel">
+
+          <section class="panel detail-panel">
+            <div class="panel-title">任务详情</div>
+            <div id="taskDetail" class="task-detail">
+              <strong>未选择任务</strong>
+              <span>在左侧选择一个任务查看详情</span>
+              <dl>
+                <div><dt>到期时间</dt><dd>—</dd></div>
+                <div><dt>提醒</dt><dd>未设置</dd></div>
+                <div><dt>标签</dt><dd>未设置</dd></div>
+                <div><dt>子任务进度</dt><dd>—</dd></div>
+                <div><dt>备注</dt><dd>—</dd></div>
+              </dl>
+            </div>
+          </section>
+
+          <section class="panel ai-panel compact-panel">
             <div class="panel-title">随记收件箱</div>
             <div class="card-sub">保存原始输入，AI 自动整理摘要、类型、标签、日期、情绪和待办草稿。</div>
             <label class="field">
@@ -245,9 +311,10 @@
             <div id="recordList" class="record-list"></div>
           </section>
           <section class="panel daily-plan-panel">
-            <div class="panel-title">今日计划</div>
+            <div class="panel-title">归档中心</div>
             <div class="card-sub">根据未完成任务生成今天的执行建议，暂不自动创建新任务。</div>
             <div class="row">
+              <button id="btnToggleArchive" class="btn btn-secondary" type="button">进入归档</button>
               <button id="btnDailyPlan" class="btn btn-secondary" type="button">生成今日计划</button>
               <div id="dailyPlanMsg" class="msg"></div>
             </div>
@@ -261,11 +328,12 @@
               <div id="notificationStatus" class="msg">未开启</div>
             </div>
           </section>
-        </aside>
+          </aside>
+        </div>
       </section>
     </main>
 
-    <a class="mobile-fab" href="#newTitle" aria-label="新增代办">新增</a>
+    <a class="mobile-fab" href="#newTitle" aria-label="新增代办">＋</a>
     <nav class="mobile-nav" aria-label="移动端主导航">
       <a href="#todoList">待办</a>
       <a href="#calendarGrid">日历</a>
