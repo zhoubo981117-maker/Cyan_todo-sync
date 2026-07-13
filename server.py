@@ -11,8 +11,10 @@ import secrets
 import smtplib
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
+import traceback
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -82,6 +84,29 @@ def _json_bytes(obj: Any) -> bytes:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _log_unhandled_api_exception(method: str, path: str, exc: Exception) -> None:
+    """Emit actionable production diagnostics without logging request secrets."""
+    frames = [
+        f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}"
+        for frame in traceback.extract_tb(exc.__traceback__)[-8:]
+    ]
+    event: dict[str, Any] = {
+        "event": "api_unhandled_exception",
+        "method": method,
+        "path": path,
+        "exceptionType": type(exc).__name__,
+        "frames": frames,
+    }
+    sqlstate = getattr(exc, "sqlstate", None)
+    if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+        event["sqlstate"] = sqlstate
+    print(
+        json.dumps(event, ensure_ascii=True, separators=(",", ":")),
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def _git_version() -> dict[str, str]:
@@ -4102,8 +4127,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             self._send_json(*json_error(404, "not found"))
-        except Exception:
+        except Exception as exc:
             # Avoid leaking details to clients; keep it deterministic.
+            _log_unhandled_api_exception(method, path, exc)
             self._send_json(*json_error(500, "internal error"))
 
     def _create_next_repeat_todo(self, user_id: int, todo_id: int) -> None:

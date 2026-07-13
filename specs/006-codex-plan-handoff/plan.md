@@ -134,3 +134,10 @@ git diff --check
 ## 复杂度追踪
 
 无宪法 FAIL，不需要复杂度豁免。
+
+## 生产 PostgreSQL 热修复迭代（2026-07-13）
+
+- 首次合并提交 `e9ddd20` 已由 GitHub CI 与 Vercel Production 成功部署，公开生产别名的 `/api/version` 返回相同提交。
+- 生产合成冒烟实际发现 `POST /api/register` 返回 `500`；复用既有认证会话后，`POST /api/planning/codex/preview` 同样返回 `500`，而计划 GET 与静态页面正常。
+- 热修复先补安全诊断红灯：运行时异常日志必须只包含方法、路径、异常类型、SQLSTATE 与不带局部变量的堆栈位置，禁止记录异常消息、请求体、认证头或凭据。
+- 取得生产异常位置后，再补精确 PostgreSQL 回归测试与最小修复；重新运行全量测试、子 Agent 复核、PR/CI、Production 版本核验和完整合成冒烟，最后才导入真实日计划。
