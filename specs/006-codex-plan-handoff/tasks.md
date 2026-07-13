@@ -158,8 +158,8 @@ description: "Codex 规划交接与每日任务刷新实施任务"
 - [x] T048 在 `specs/006-codex-plan-handoff/tasks.md` 勾选实际完成任务、记录验收摘要和仍有风险
 - [x] T049 显式暂存本轮文件并核对 `git diff --cached`，确保 `reports/` 与其它用户文件未进入提交
 - [x] T050 提交并推送 `codex/006-codex-plan-handoff`，确认 GitHub PR/CI 成功后合并到 `main`
-- [ ] T051 验证目标 `main` 提交的 Vercel Production 状态和生产 `/api/version`，再用认证会话完成合成计划的预览、应用、重复幂等与读取冒烟（版本核验已通过；生产 PostgreSQL 预览返回 `500`，转入 Phase 9 热修复）
-- [ ] T052 通过生产认证 UI/API 导入用户当日真实计划；不得把个人路线、院校数据或公司业务数据写入 Git 仓库
+- [x] T051 验证目标 `main` 提交的 Vercel Production 状态和生产 `/api/version`，并在热修复后用合成账号完成注册、预览、首次应用、重复幂等、回读与生成 todo 清理
+- [x] T052 通过生产认证 UI 导入用户 2026-07-13 当日真实计划，验证 110/120 分钟、首次新增 3、重复新增 0/保留 3 及页面重载回读；个人计划正文未写入 Git 仓库
 
 ---
 
@@ -170,8 +170,8 @@ description: "Codex 规划交接与每日任务刷新实施任务"
 - [x] T055 [TDD] 根据生产证据增加 PostgreSQL 兼容回归红灯，覆盖注册和首次计划预览
 - [x] T056 实现最小 PostgreSQL 修复，运行相关测试、全量测试、语法检查和 `git diff --check`
 - [x] T057 由独立子 Agent 复核热修复的正确性、数据安全与无回归风险
-- [ ] T058 提交、推送、PR、CI、合并并确认新提交进入 Vercel Production
-- [ ] T059 在生产完成注册、预览、首次应用、重复幂等、回读和清理的合成冒烟，确认关联路径无新增 `500`
+- [x] T058 提交并推送 `7754212`，通过 PR #9、GitHub CI 与 Vercel Preview 后合并为 `main@6e7e65a`，并确认 Vercel Production 与 `/api/version` 均为该提交
+- [x] T059 在生产完成注册、预览、首次应用、重复幂等、回读和生成 todo 清理的合成冒烟；目标 Production 部署的关联路径未出现新增 `500`
 
 ---
 
@@ -254,4 +254,7 @@ API 合约稳定后：
 - 独立子 Agent 首轮发现 Postgres 多实例、SQLite 共享事务、owner 防御和密码重置并发/会话风险；均补红灯后修复。最终复核无 P1 阻塞。
 - 非阻塞遗留：已知账号同步等待 SMTP、未知账号立即返回，仍可能存在响应耗时侧信道；当前没有可用的真实 Postgres 测试实例，跨实例锁由 fake psycopg 顺序测试与代码审查覆盖，生产部署后继续观察。
 - 已使用显式文件列表暂存并核对 `git diff --cached --name-status`/`--check`；用户的 `reports/` 保持未跟踪，未进入 index。
-- 待 T050–T052 填写 GitHub、Vercel 与生产真实计划导入结果。
+- GitHub 交付：功能 PR #7、诊断 PR #8 与连接恢复 PR #9 均已通过 CI 并合并；连接恢复提交 `7754212` 合并为 `main@6e7e65a`。
+- Vercel 交付：连接恢复 Preview 与 Production 均为 `READY`，公开生产别名的 `/api/version` 和 `/api/health` 均返回 `6e7e65a`。
+- 生产合成冒烟：注册、预览、首次应用、重复幂等、回读与生成 todo 清理全部成功；首次新增 1，重复新增 0/保留 1，清理后活动列表不再包含该 todo；该 Production 部署未检出相关 `500`。
+- 生产真实计划：通过既有认证 UI 导入 2026-07-13 修订，预览与重载回读均为 110/120 分钟和 3 个执行项；首次新增 3，重复确认新增 0/保留 3。个人计划正文未写入仓库。
