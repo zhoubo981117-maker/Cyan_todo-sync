@@ -1,4 +1,5 @@
 import copy
+import io
 import json
 import os
 import sqlite3
@@ -923,6 +924,54 @@ class CodexPlanHandoffTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(baseline["title"], "既有任务")
         self.assertIsNone(baseline["deleted_at"])
+
+    def test_unhandled_preview_error_logs_safe_diagnostics_without_secrets(self):
+        exception_message = (
+            "EXCEPTION_MESSAGE_MUST_NOT_LEAK "
+            "private.person@example.test Password-Must-Not-Leak body-token-must-not-leak"
+        )
+        payload = self.payload()
+        payload.update(
+            {
+                "email": "private.person@example.test",
+                "password": "Password-Must-Not-Leak",
+                "token": "body-token-must-not-leak",
+                "requestBodyMarker": "REQUEST_BODY_MUST_NOT_LEAK",
+            }
+        )
+
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            with patch.object(
+                server,
+                "preview_codex_plan",
+                side_effect=RuntimeError(exception_message),
+            ):
+                status, data = self.request(
+                    "POST", "/api/planning/codex/preview", payload
+                )
+
+        self.assertEqual(status, 500, data)
+        self.assertEqual(data, {"ok": False, "error": "internal error"})
+        diagnostics = stderr.getvalue()
+        self.assertIn("POST", diagnostics)
+        self.assertIn("/api/planning/codex/preview", diagnostics)
+        self.assertIn("RuntimeError", diagnostics)
+        self.assertRegex(
+            diagnostics,
+            r"server\.py:\d+(?: in [A-Za-z_][A-Za-z0-9_]*)?",
+            "日志必须至少包含一个不展开局部变量的堆栈位置",
+        )
+        for secret in (
+            exception_message,
+            "EXCEPTION_MESSAGE_MUST_NOT_LEAK",
+            "Authorization",
+            self.token,
+            "REQUEST_BODY_MUST_NOT_LEAK",
+            "private.person@example.test",
+            "Password-Must-Not-Leak",
+            "body-token-must-not-leak",
+        ):
+            self.assertNotIn(secret, diagnostics)
 
     def test_concurrent_identical_apply_creates_only_one_plan_and_todo_set(self):
         payload = self.payload(

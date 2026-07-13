@@ -157,9 +157,21 @@ description: "Codex 规划交接与每日任务刷新实施任务"
 - [x] T047 让独立子 Agent 审查 `server.py`、`pg_compat.py`、`web/`、`tests/` 与 `specs/006-codex-plan-handoff/`，并修复其确认的阻塞问题
 - [x] T048 在 `specs/006-codex-plan-handoff/tasks.md` 勾选实际完成任务、记录验收摘要和仍有风险
 - [x] T049 显式暂存本轮文件并核对 `git diff --cached`，确保 `reports/` 与其它用户文件未进入提交
-- [ ] T050 提交并推送 `codex/006-codex-plan-handoff`，确认 GitHub PR/CI 成功后合并到 `main`
-- [ ] T051 验证目标 `main` 提交的 Vercel Production 状态和生产 `/api/version`，再用认证会话完成合成计划的预览、应用、重复幂等与读取冒烟
+- [x] T050 提交并推送 `codex/006-codex-plan-handoff`，确认 GitHub PR/CI 成功后合并到 `main`
+- [ ] T051 验证目标 `main` 提交的 Vercel Production 状态和生产 `/api/version`，再用认证会话完成合成计划的预览、应用、重复幂等与读取冒烟（版本核验已通过；生产 PostgreSQL 预览返回 `500`，转入 Phase 9 热修复）
 - [ ] T052 通过生产认证 UI/API 导入用户当日真实计划；不得把个人路线、院校数据或公司业务数据写入 Git 仓库
+
+---
+
+## Phase 9：生产 PostgreSQL 热修复
+
+- [x] T053 [TDD] 为 API 未捕获异常增加安全结构化诊断红灯，验证日志不含异常消息、请求体、认证头、邮箱、密码或 token
+- [ ] T054 实现最小安全诊断并部署 Preview/Production，定位注册与计划预览的精确异常类型和代码位置
+- [ ] T055 [TDD] 根据生产证据增加 PostgreSQL 兼容回归红灯，覆盖注册和首次计划预览
+- [ ] T056 实现最小 PostgreSQL 修复，运行相关测试、全量测试、语法检查和 `git diff --check`
+- [ ] T057 由独立子 Agent 复核热修复的正确性、数据安全与无回归风险
+- [ ] T058 提交、推送、PR、CI、合并并确认新提交进入 Vercel Production
+- [ ] T059 在生产完成注册、预览、首次应用、重复幂等、回读和清理的合成冒烟，确认关联路径无新增 `500`
 
 ---
 
