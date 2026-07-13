@@ -19,6 +19,22 @@ os.environ["TODO_DATA_DIR"] = str(Path(__file__).resolve().parent / "tmp_data")
 import server  # noqa: E402
 
 
+class _PingRequiredConnection:
+    def __init__(self, delegate):
+        self.delegate = delegate
+        self.ready = False
+        self.ping_calls = 0
+
+    def ping(self):
+        self.ping_calls += 1
+        self.ready = True
+
+    def execute(self, sql, params=()):
+        if not self.ready:
+            raise RuntimeError("database ping required before business SQL")
+        return self.delegate.execute(sql, params)
+
+
 class CodexPlanHandoffTests(unittest.TestCase):
     def setUp(self):
         self.old_db = server.DB
@@ -972,6 +988,26 @@ class CodexPlanHandoffTests(unittest.TestCase):
             "body-token-must-not-leak",
         ):
             self.assertNotIn(secret, diagnostics)
+
+    def test_postgres_style_connection_is_pinged_before_register_and_preview(self):
+        register_db = _PingRequiredConnection(self.conn)
+        server.DB = register_db
+        status, data = self.request(
+            "POST",
+            "/api/register",
+            {"email": "ping-register@example.com", "password": "password"},
+            token=False,
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(register_db.ping_calls, 1)
+
+        preview_db = _PingRequiredConnection(self.conn)
+        server.DB = preview_db
+        status, data = self.request(
+            "POST", "/api/planning/codex/preview", self.payload()
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(preview_db.ping_calls, 1)
 
     def test_concurrent_identical_apply_creates_only_one_plan_and_todo_set(self):
         payload = self.payload(

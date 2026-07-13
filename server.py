@@ -2805,6 +2805,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(code, obj)
                 return
 
+            # Serverless instances can be frozen long enough for a global
+            # Postgres connection to become stale. Validate it before any
+            # request that can touch DB state; ping() reconnects only around
+            # SELECT 1 and never retries an uncertain business write.
+            ping = getattr(DB, "ping", None)
+            if callable(ping):
+                ping()
+
             if method == "POST" and path == "/api/feishu/events":
                 body, err = parse_json_body(self)
                 if err:
