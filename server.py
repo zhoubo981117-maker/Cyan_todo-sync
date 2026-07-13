@@ -11,7 +11,9 @@ import secrets
 import smtplib
 import sqlite3
 import subprocess
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -20,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 from urllib import error as urlerror
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 
@@ -256,7 +258,7 @@ def _send_reset_email(email: str, reset_url: str, code: str) -> bool:
     password = os.environ.get("TODO_SMTP_PASSWORD", "").strip()
     sender = os.environ.get("TODO_SMTP_FROM", user).strip()
     if not host or not user or not password or not sender:
-        print(f"[password-reset] SMTP not configured. email={email} code={code} url={reset_url}", flush=True)
+        print("[password-reset] SMTP not configured.", flush=True)
         return False
 
     port = int(os.environ.get("TODO_SMTP_PORT", "465"))
@@ -264,11 +266,11 @@ def _send_reset_email(email: str, reset_url: str, code: str) -> bool:
     msg["Subject"] = "Todo Sync 密码重置"
     msg["From"] = sender
     msg["To"] = email
-    msg.set_content(
-        f"你的 Todo Sync 密码重置验证码是：{code}\n\n"
-        f"也可以打开这个链接完成重置：\n{reset_url}\n\n"
-        "验证码 30 分钟内有效。如果不是你本人操作，可以忽略这封邮件。"
-    )
+    body = f"你的 Todo Sync 密码重置验证码是：{code}\n\n"
+    if reset_url:
+        body += f"也可以打开这个链接完成重置：\n{reset_url}\n\n"
+    body += "验证码 30 分钟内有效。如果不是你本人操作，可以忽略这封邮件。"
+    msg.set_content(body)
     if port == 465:
         with smtplib.SMTP_SSL(host, port, timeout=10) as smtp:
             smtp.login(user, password)
@@ -278,8 +280,20 @@ def _send_reset_email(email: str, reset_url: str, code: str) -> bool:
             smtp.starttls()
             smtp.login(user, password)
             smtp.send_message(msg)
-    print(f"[password-reset] SMTP send success. email={email} host={host} port={port} sender={sender}", flush=True)
+    print("[password-reset] SMTP send success.", flush=True)
     return True
+
+
+def _password_reset_url(token: str, email: str) -> str:
+    """Build reset links only from an explicitly configured, trusted origin."""
+    base_url = os.environ.get("TODO_PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not base_url:
+        return ""
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        print("[password-reset] TODO_PUBLIC_BASE_URL is invalid; reset link omitted.", flush=True)
+        return ""
+    return f"{base_url}/?{urlencode({'resetToken': token, 'email': email})}"
 
 
 def _smtp_configured() -> bool:
@@ -302,8 +316,13 @@ def _smtp_status_for_log() -> str:
     )
 
 
-def _recent_password_reset_request(user_id: int, now: datetime) -> Optional[int]:
-    row = DB.execute(
+def _recent_password_reset_request(
+    user_id: int,
+    now: datetime,
+    conn: Optional[sqlite3.Connection] = None,
+) -> Optional[int]:
+    connection = conn or DB
+    row = connection.execute(
         """
         SELECT created_at
         FROM password_reset_tokens
@@ -322,6 +341,39 @@ def _recent_password_reset_request(user_id: int, now: datetime) -> Optional[int]
     elapsed = int((now - created).total_seconds())
     remaining = RESET_REQUEST_COOLDOWN_SECONDS - elapsed
     return remaining if remaining > 0 else None
+
+
+def _create_password_reset_credential(
+    conn: sqlite3.Connection,
+    user_id: int,
+    now: datetime,
+    token: str,
+    code: str,
+) -> bool:
+    """Atomically enforce cooldown and create one reset credential."""
+    now = now.astimezone(timezone.utc).replace(microsecond=0)
+    with _database_atomic(conn):
+        advisory_lock = getattr(conn, "advisory_xact_lock", None)
+        if callable(advisory_lock):
+            advisory_lock("password-reset", user_id)
+        if _recent_password_reset_request(user_id, now, conn):
+            return False
+        expires_at = (now + timedelta(seconds=RESET_TOKEN_TTL_SECONDS)).isoformat()
+        conn.execute(
+            """
+            INSERT INTO password_reset_tokens(
+              user_id, token_hash, code, expires_at, used_at, created_at
+            ) VALUES (?, ?, ?, ?, NULL, ?)
+            """,
+            (
+                user_id,
+                _hash_reset_token(token),
+                _hash_reset_token(f"code:{code}"),
+                expires_at,
+                now.isoformat(),
+            ),
+        )
+    return True
 
 
 def open_db():
@@ -350,6 +402,7 @@ def init_db(conn: sqlite3.Connection) -> None:
           email TEXT NOT NULL UNIQUE,
           pw_salt BLOB NOT NULL,
           pw_hash BLOB NOT NULL,
+          session_version INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL
         );
 
@@ -383,6 +436,40 @@ def init_db(conn: sqlite3.Connection) -> None:
           FOREIGN KEY(todo_id) REFERENCES todos(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS daily_plans (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          owner_user_id INTEGER NOT NULL,
+          source TEXT NOT NULL,
+          plan_date TEXT NOT NULL,
+          revision TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          capacity_minutes INTEGER NOT NULL,
+          payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(owner_user_id) REFERENCES users(id) ON DELETE CASCADE,
+          UNIQUE(owner_user_id, source, plan_date)
+        );
+
+        CREATE TABLE IF NOT EXISTS daily_plan_items (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          daily_plan_id INTEGER NOT NULL,
+          source_key TEXT NOT NULL,
+          todo_id INTEGER NULL,
+          title TEXT NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          urgency INTEGER NOT NULL DEFAULT 1,
+          due_at TEXT NULL,
+          planned_start TEXT NULL,
+          planned_minutes INTEGER NOT NULL,
+          state TEXT NOT NULL DEFAULT 'active',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(daily_plan_id) REFERENCES daily_plans(id) ON DELETE CASCADE,
+          FOREIGN KEY(todo_id) REFERENCES todos(id) ON DELETE SET NULL,
+          UNIQUE(daily_plan_id, source_key)
+        );
+
         CREATE TABLE IF NOT EXISTS records (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           owner_user_id INTEGER NOT NULL,
@@ -411,12 +498,16 @@ def init_db(conn: sqlite3.Connection) -> None:
           code TEXT NOT NULL,
           expires_at TEXT NOT NULL,
           used_at TEXT NULL,
+          failed_attempts INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
           FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
         );
 
         CREATE INDEX IF NOT EXISTS idx_todos_owner_updated ON todos(owner_user_id, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_subtasks_todo ON subtasks(todo_id);
+        CREATE INDEX IF NOT EXISTS idx_daily_plans_owner_date ON daily_plans(owner_user_id, source, plan_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_daily_plan_items_state ON daily_plan_items(daily_plan_id, state);
+        CREATE INDEX IF NOT EXISTS idx_daily_plan_items_todo ON daily_plan_items(todo_id);
         CREATE INDEX IF NOT EXISTS idx_records_owner_updated ON records(owner_user_id, updated_at DESC);
         """
     )
@@ -454,6 +545,12 @@ def migrate_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE records ADD COLUMN source_sender_json TEXT NOT NULL DEFAULT '{}'")
     if not _column_exists(conn, "records", "ai_items_json"):
         conn.execute("ALTER TABLE records ADD COLUMN ai_items_json TEXT NOT NULL DEFAULT '[]'")
+    if not _column_exists(conn, "users", "session_version"):
+        conn.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0")
+    if not _column_exists(conn, "password_reset_tokens", "failed_attempts"):
+        conn.execute(
+            "ALTER TABLE password_reset_tokens ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0"
+        )
 
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_todos_owner_client_id ON todos(owner_user_id, client_id)"
@@ -1581,7 +1678,21 @@ def require_user(handler: BaseHTTPRequestHandler) -> Optional[User]:
     email = payload.get("email")
     if not isinstance(uid, int) or not isinstance(email, str):
         return None
-    return User(id=uid, email=email)
+    token_version = payload.get("ver", 0)
+    if isinstance(token_version, bool) or not isinstance(token_version, int):
+        return None
+    row = DB.execute(
+        "SELECT email, session_version FROM users WHERE id = ?",
+        (uid,),
+    ).fetchone()
+    if not row:
+        return None
+    stored_email = str(row["email"])
+    if not hmac.compare_digest(stored_email, email):
+        return None
+    if int(row["session_version"] or 0) != token_version:
+        return None
+    return User(id=uid, email=stored_email)
 
 
 def _normalize_client_id(value: Any) -> Optional[str]:
@@ -1615,6 +1726,838 @@ def _parse_since(query: dict[str, list[str]]) -> Optional[str]:
     if len(since) > 64:
         return None
     return since
+
+
+class PlanRequestError(ValueError):
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        *,
+        current_revision: Optional[str] = None,
+        preview: Optional[dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.current_revision = current_revision
+        self.preview = preview
+
+    def response(self) -> tuple[int, dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "error": self.message,
+            "code": self.code,
+        }
+        if self.current_revision is not None:
+            payload["currentRevision"] = self.current_revision
+        if self.preview is not None:
+            payload["preview"] = self.preview
+        return self.status, payload
+
+
+def _invalid_plan(message: str) -> PlanRequestError:
+    return PlanRequestError(400, "INVALID_PLAN", message)
+
+
+def _plan_text(value: Any, field: str, max_len: int, *, required: bool = True) -> str:
+    if not isinstance(value, str):
+        raise _invalid_plan(f"{field} must be a string")
+    cleaned = " ".join(value.strip().split())
+    if required and not cleaned:
+        raise _invalid_plan(f"{field} required")
+    if len(cleaned) > max_len:
+        raise _invalid_plan(f"{field} too long")
+    return cleaned
+
+
+def _plan_int(value: Any, field: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _invalid_plan(f"{field} must be an integer")
+    if value < minimum or value > maximum:
+        raise _invalid_plan(f"{field} out of range")
+    return value
+
+
+def normalize_codex_plan_payload(body: Any) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        raise _invalid_plan("JSON object required")
+    for field in ("source", "planDate", "revision", "baseRevision", "items"):
+        if field not in body:
+            raise _invalid_plan(f"{field} required")
+
+    source = _plan_text(body.get("source"), "source", 32)
+    plan_date = _plan_text(body.get("planDate"), "planDate", 10)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", plan_date):
+        raise _invalid_plan("planDate must use YYYY-MM-DD")
+    try:
+        parsed_date = datetime.strptime(plan_date, "%Y-%m-%d")
+    except ValueError as exc:
+        raise _invalid_plan("planDate is invalid") from exc
+    if parsed_date.strftime("%Y-%m-%d") != plan_date:
+        raise _invalid_plan("planDate is invalid")
+
+    revision = _plan_text(body.get("revision"), "revision", 64)
+    base_raw = body.get("baseRevision")
+    if base_raw is None:
+        base_revision = None
+    else:
+        base_revision = _plan_text(base_raw, "baseRevision", 64)
+
+    capacity = _plan_int(body.get("capacityMinutes", 120), "capacityMinutes", 30, 720)
+    raw_items = body.get("items")
+    if not isinstance(raw_items, list):
+        raise _invalid_plan("items must be an array")
+    if not 1 <= len(raw_items) <= 20:
+        raise _invalid_plan("items must contain 1 to 20 entries")
+
+    items: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for index, raw_item in enumerate(raw_items):
+        prefix = f"items[{index}]"
+        if not isinstance(raw_item, dict):
+            raise _invalid_plan(f"{prefix} must be an object")
+        for field in ("sourceKey", "title", "plannedMinutes"):
+            if field not in raw_item:
+                raise _invalid_plan(f"{prefix}.{field} required")
+        source_key = _plan_text(raw_item.get("sourceKey"), f"{prefix}.sourceKey", 80)
+        if source_key in seen_keys:
+            raise _invalid_plan(f"duplicate sourceKey: {source_key}")
+        seen_keys.add(source_key)
+        title = _plan_text(raw_item.get("title"), f"{prefix}.title", 160)
+        note_raw = raw_item.get("note", "")
+        note = _plan_text(note_raw, f"{prefix}.note", 1000, required=False)
+        urgency = _plan_int(raw_item.get("urgency", 1), f"{prefix}.urgency", 0, 3)
+        minutes = _plan_int(
+            raw_item.get("plannedMinutes"), f"{prefix}.plannedMinutes", 5, 480
+        )
+
+        start_raw = raw_item.get("plannedStart")
+        planned_start: Optional[str]
+        if start_raw in (None, ""):
+            planned_start = None
+        elif isinstance(start_raw, str) and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", start_raw):
+            planned_start = start_raw
+        else:
+            raise _invalid_plan(f"{prefix}.plannedStart is invalid")
+
+        due_raw = raw_item.get("dueAt")
+        due_at: Optional[str]
+        if due_raw in (None, ""):
+            due_at = None
+        elif not isinstance(due_raw, str):
+            raise _invalid_plan(f"{prefix}.dueAt is invalid")
+        else:
+            try:
+                parsed_due = datetime.fromisoformat(due_raw.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise _invalid_plan(f"{prefix}.dueAt is invalid") from exc
+            if parsed_due.tzinfo is None or parsed_due.utcoffset() is None:
+                raise _invalid_plan(f"{prefix}.dueAt must include a timezone")
+            due_at = parsed_due.replace(microsecond=0).isoformat()
+
+        items.append(
+            {
+                "sourceKey": source_key,
+                "title": title,
+                "note": note,
+                "urgency": urgency,
+                "plannedStart": planned_start,
+                "plannedMinutes": minutes,
+                "dueAt": due_at,
+            }
+        )
+
+    canonical = {
+        "source": source,
+        "planDate": plan_date,
+        "revision": revision,
+        "capacityMinutes": capacity,
+        "items": items,
+    }
+    payload_json = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return {
+        **canonical,
+        "baseRevision": base_revision,
+        "contentHash": hashlib.sha256(payload_json.encode("utf-8")).hexdigest(),
+        "payloadJson": payload_json,
+    }
+
+
+def _plan_row(
+    conn: sqlite3.Connection, user_id: int, source: str, plan_date: str
+):
+    return conn.execute(
+        """
+        SELECT * FROM daily_plans
+        WHERE owner_user_id = ? AND source = ? AND plan_date = ?
+        """,
+        (user_id, source, plan_date),
+    ).fetchone()
+
+
+def _plan_item_rows(conn: sqlite3.Connection, plan_id: int) -> list[Any]:
+    return conn.execute(
+        """
+        SELECT dpi.*,
+               dp.owner_user_id AS plan_owner_user_id,
+               t.owner_user_id AS todo_owner_user_id,
+               t.title AS todo_title, t.note AS todo_note,
+               t.urgency AS todo_urgency, t.due_at AS todo_due_at,
+               t.done AS todo_done, t.done_at AS todo_done_at,
+               t.deleted_at AS todo_deleted_at,
+               t.archived_at AS todo_archived_at,
+               t.client_id AS todo_client_id, t.updated_at AS todo_updated_at
+        FROM daily_plan_items dpi
+        JOIN daily_plans dp ON dp.id = dpi.daily_plan_id
+        LEFT JOIN todos t
+          ON t.id = dpi.todo_id AND t.owner_user_id = dp.owner_user_id
+        WHERE dpi.daily_plan_id = ?
+        ORDER BY dpi.id ASC
+        """,
+        (plan_id,),
+    ).fetchall()
+
+
+def _prior_item_row(
+    conn: sqlite3.Connection,
+    user_id: int,
+    source: str,
+    plan_date: str,
+    source_key: str,
+):
+    return conn.execute(
+        """
+        SELECT dpi.*, dp.plan_date AS prior_plan_date, dp.revision AS prior_revision,
+               t.owner_user_id AS todo_owner_user_id,
+               t.title AS todo_title, t.note AS todo_note,
+               t.urgency AS todo_urgency, t.due_at AS todo_due_at,
+               t.done AS todo_done, t.done_at AS todo_done_at,
+               t.deleted_at AS todo_deleted_at,
+               t.archived_at AS todo_archived_at,
+               t.client_id AS todo_client_id, t.updated_at AS todo_updated_at
+        FROM daily_plan_items dpi
+        JOIN daily_plans dp ON dp.id = dpi.daily_plan_id
+        LEFT JOIN todos t
+          ON t.id = dpi.todo_id AND t.owner_user_id = dp.owner_user_id
+        WHERE dp.owner_user_id = ? AND dp.source = ? AND dp.plan_date < ?
+          AND dpi.source_key = ? AND dpi.state = 'active'
+        ORDER BY dp.plan_date DESC, dpi.id DESC
+        LIMIT 1
+        """,
+        (user_id, source, plan_date, source_key),
+    ).fetchone()
+
+
+def _todo_closed(row: Any) -> bool:
+    return (
+        row is None
+        or row["todo_id"] is None
+        or row["todo_owner_user_id"] is None
+        or bool(row["todo_done"])
+        or row["todo_deleted_at"] is not None
+        or row["todo_archived_at"] is not None
+    )
+
+
+def _protected_plan_fields(row: Any) -> list[str]:
+    if row is None or row["todo_id"] is None:
+        return []
+    protected: list[str] = []
+    comparisons = (
+        ("title", row["title"], row["todo_title"]),
+        ("note", row["note"], row["todo_note"]),
+        ("urgency", int(row["urgency"]), int(row["todo_urgency"])),
+        ("dueAt", row["due_at"], row["todo_due_at"]),
+    )
+    for field, planned, current in comparisons:
+        if planned != current:
+            protected.append(field)
+    return protected
+
+
+def _plan_item_changed(row: Any, item: dict[str, Any]) -> bool:
+    return row["state"] != "active" or any(
+        (
+            row["title"] != item["title"],
+            row["note"] != item["note"],
+            int(row["urgency"]) != item["urgency"],
+            row["due_at"] != item["dueAt"],
+            row["planned_start"] != item["plannedStart"],
+            int(row["planned_minutes"]) != item["plannedMinutes"],
+        )
+    )
+
+
+def _carryover_candidates(
+    conn: sqlite3.Connection,
+    user_id: int,
+    source: str,
+    plan_date: str,
+    excluded_keys: set[str],
+) -> list[dict[str, Any]]:
+    prior = conn.execute(
+        """
+        SELECT MAX(plan_date) AS plan_date
+        FROM daily_plans
+        WHERE owner_user_id = ? AND source = ? AND plan_date < ?
+        """,
+        (user_id, source, plan_date),
+    ).fetchone()
+    prior_date = prior["plan_date"] if prior else None
+    if not prior_date:
+        return []
+    rows = conn.execute(
+        """
+        SELECT dpi.*, dp.plan_date AS prior_plan_date, dp.revision AS prior_revision,
+               t.title AS todo_title, t.done AS todo_done,
+               t.deleted_at AS todo_deleted_at, t.archived_at AS todo_archived_at,
+               t.client_id AS todo_client_id
+        FROM daily_plan_items dpi
+        JOIN daily_plans dp ON dp.id = dpi.daily_plan_id
+        JOIN todos t
+          ON t.id = dpi.todo_id AND t.owner_user_id = dp.owner_user_id
+        WHERE dp.owner_user_id = ? AND dp.source = ? AND dp.plan_date = ?
+          AND dpi.state = 'active' AND t.done = 0
+          AND t.deleted_at IS NULL AND t.archived_at IS NULL
+        ORDER BY dpi.id ASC
+        """,
+        (user_id, source, prior_date),
+    ).fetchall()
+    return [
+        {
+            "sourceKey": row["source_key"],
+            "title": row["todo_title"],
+            "plannedStart": row["planned_start"],
+            "plannedMinutes": int(row["planned_minutes"]),
+            "fromPlanDate": row["prior_plan_date"],
+            "todoId": int(row["todo_id"]),
+        }
+        for row in rows
+        if row["source_key"] not in excluded_keys
+    ]
+
+
+def preview_codex_plan(
+    conn: sqlite3.Connection,
+    user_id: int,
+    body: dict[str, Any],
+    *,
+    normalized: bool = False,
+) -> dict[str, Any]:
+    plan = body if normalized else normalize_codex_plan_payload(body)
+    current = _plan_row(conn, user_id, plan["source"], plan["planDate"])
+    already_applied = False
+    if current:
+        current_revision = str(current["revision"])
+        if current_revision == plan["revision"] and current["content_hash"] == plan["contentHash"]:
+            already_applied = True
+        elif current_revision == plan["revision"]:
+            raise PlanRequestError(
+                409,
+                "REVISION_CONFLICT",
+                "revision already applied with different content",
+                current_revision=current_revision,
+            )
+        elif plan["baseRevision"] != current_revision:
+            raise PlanRequestError(
+                409,
+                "STALE_PLAN",
+                "plan changed since base revision",
+                current_revision=current_revision,
+            )
+    elif plan["baseRevision"] is not None:
+        raise PlanRequestError(409, "STALE_PLAN", "first plan must not set baseRevision")
+
+    current_rows = _plan_item_rows(conn, int(current["id"])) if current else []
+    current_by_key = {str(row["source_key"]): row for row in current_rows}
+    requested_keys = {str(item["sourceKey"]) for item in plan["items"]}
+    actions: list[dict[str, Any]] = []
+    counts = {
+        "create": 0,
+        "update": 0,
+        "keep": 0,
+        "carryover": 0,
+        "remove": 0,
+        "protected": 0,
+        "conflict": 0,
+    }
+
+    for item in plan["items"]:
+        source_key = item["sourceKey"]
+        row = current_by_key.get(source_key)
+        prior = None
+        protected: list[str] = []
+        if row is not None:
+            if _todo_closed(row):
+                action = "conflict"
+            else:
+                protected = _protected_plan_fields(row)
+                if protected:
+                    action = "protected"
+                elif _plan_item_changed(row, item):
+                    action = "update"
+                else:
+                    action = "keep"
+        else:
+            prior = _prior_item_row(
+                conn, user_id, plan["source"], plan["planDate"], source_key
+            )
+            if prior is not None:
+                if _todo_closed(prior):
+                    action = "conflict"
+                else:
+                    action = "carryover"
+                    protected = _protected_plan_fields(prior)
+            else:
+                action = "create"
+        counts[action] += 1
+        actions.append(
+            {
+                "sourceKey": source_key,
+                "action": action,
+                "title": item["title"],
+                "protectedFields": protected,
+            }
+        )
+
+    for source_key, row in current_by_key.items():
+        if row["state"] == "active" and source_key not in requested_keys:
+            counts["remove"] += 1
+            actions.append(
+                {
+                    "sourceKey": source_key,
+                    "action": "remove",
+                    "title": row["title"],
+                    "protectedFields": [],
+                }
+            )
+
+    planned_minutes = sum(int(item["plannedMinutes"]) for item in plan["items"])
+    remaining = int(plan["capacityMinutes"]) - planned_minutes
+    over_capacity = remaining < 0
+    result = {
+        "plan": {
+            "source": plan["source"],
+            "planDate": plan["planDate"],
+            "revision": plan["revision"],
+            "contentHash": plan["contentHash"],
+            "capacityMinutes": plan["capacityMinutes"],
+            "plannedMinutes": planned_minutes,
+            "remainingMinutes": remaining,
+            "overCapacity": over_capacity,
+        },
+        "canApply": not over_capacity and counts["conflict"] == 0,
+        "alreadyApplied": already_applied,
+        "actions": actions,
+        "carryoverCandidates": _carryover_candidates(
+            conn, user_id, plan["source"], plan["planDate"], requested_keys
+        ),
+        "counts": counts,
+        "_normalized": plan,
+    }
+    return result
+
+
+PLAN_APPLY_LOCK = threading.RLock()
+SQLITE_API_LOCK = threading.RLock()
+
+
+@contextmanager
+def _database_atomic(conn: sqlite3.Connection):
+    if hasattr(conn, "atomic"):
+        with conn.atomic():
+            yield conn
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+def _apply_todo_fields(
+    conn: sqlite3.Connection,
+    user_id: int,
+    row: Any,
+    item: dict[str, Any],
+    protected: set[str],
+    now: str,
+) -> None:
+    assignments: list[str] = []
+    values: list[Any] = []
+    for api_field, column in (
+        ("title", "title"),
+        ("note", "note"),
+        ("urgency", "urgency"),
+        ("dueAt", "due_at"),
+    ):
+        if api_field not in protected:
+            assignments.append(f"{column} = ?")
+            values.append(item[api_field])
+    if assignments:
+        assignments.append("updated_at = ?")
+        values.append(now)
+        values.append(int(row["todo_id"]))
+        values.append(user_id)
+        conn.execute(
+            f"UPDATE todos SET {', '.join(assignments)} WHERE id = ? AND owner_user_id = ?",
+            tuple(values),
+        )
+
+
+def _lock_codex_plan_transaction(
+    conn: sqlite3.Connection,
+    user_id: int,
+    plan: dict[str, Any],
+) -> None:
+    """Take cross-process plan and todo locks when the backend is Postgres."""
+    lock = getattr(conn, "advisory_xact_lock", None)
+    if not callable(lock):
+        return
+    lock("daily-plan", user_id, plan["source"], plan["planDate"])
+    keys = [item["sourceKey"] for item in plan["items"]]
+    placeholders = ",".join("?" for _ in keys)
+    conn.execute(
+        f"""
+        SELECT t.id
+        FROM daily_plan_items dpi
+        JOIN daily_plans dp ON dp.id = dpi.daily_plan_id
+        JOIN todos t
+          ON t.id = dpi.todo_id AND t.owner_user_id = dp.owner_user_id
+        WHERE dp.owner_user_id = ? AND dp.source = ?
+          AND (
+            dp.plan_date = ?
+            OR (dp.plan_date < ? AND dpi.source_key IN ({placeholders}))
+          )
+        FOR UPDATE
+        """,
+        (
+            user_id,
+            plan["source"],
+            plan["planDate"],
+            plan["planDate"],
+            *keys,
+        ),
+    ).fetchall()
+
+
+def apply_codex_plan(
+    conn: sqlite3.Connection, user_id: int, body: dict[str, Any]
+) -> dict[str, Any]:
+    normalized = normalize_codex_plan_payload(body)
+    with PLAN_APPLY_LOCK:
+        with _database_atomic(conn):
+            _lock_codex_plan_transaction(conn, user_id, normalized)
+            preview = preview_codex_plan(
+                conn, user_id, normalized, normalized=True
+            )
+            if not preview["canApply"]:
+                public_preview = {k: v for k, v in preview.items() if not k.startswith("_")}
+                raise PlanRequestError(
+                    409,
+                    "PLAN_NOT_APPLICABLE",
+                    "plan cannot be applied",
+                    preview=public_preview,
+                )
+
+            current = _plan_row(
+                conn, user_id, normalized["source"], normalized["planDate"]
+            )
+            if preview["alreadyApplied"] and current:
+                active_count = sum(
+                    1 for row in _plan_item_rows(conn, int(current["id"])) if row["state"] == "active"
+                )
+                return {
+                    "applied": True,
+                    "idempotent": True,
+                    "plan": preview["plan"],
+                    "counts": {
+                        "created": 0,
+                        "updated": 0,
+                        "kept": active_count,
+                        "carriedOver": 0,
+                        "removed": 0,
+                        "protected": 0,
+                    },
+                    "items": serialize_daily_plan_items(conn, int(current["id"])),
+                }
+
+            now = _utc_now_iso()
+            if current:
+                plan_id = int(current["id"])
+                conn.execute(
+                    """
+                    UPDATE daily_plans
+                    SET revision = ?, content_hash = ?, capacity_minutes = ?,
+                        payload_json = ?, updated_at = ?
+                    WHERE id = ? AND owner_user_id = ?
+                    """,
+                    (
+                        normalized["revision"],
+                        normalized["contentHash"],
+                        normalized["capacityMinutes"],
+                        normalized["payloadJson"],
+                        now,
+                        plan_id,
+                        user_id,
+                    ),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO daily_plans(
+                      owner_user_id, source, plan_date, revision, content_hash,
+                      capacity_minutes, payload_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        user_id,
+                        normalized["source"],
+                        normalized["planDate"],
+                        normalized["revision"],
+                        normalized["contentHash"],
+                        normalized["capacityMinutes"],
+                        normalized["payloadJson"],
+                        now,
+                        now,
+                    ),
+                )
+                plan_id = int(cursor.lastrowid)
+
+            existing_rows = _plan_item_rows(conn, plan_id)
+            existing_by_key = {str(row["source_key"]): row for row in existing_rows}
+            action_by_key = {
+                action["sourceKey"]: action for action in preview["actions"]
+            }
+            result_counts = {
+                "created": 0,
+                "updated": 0,
+                "kept": 0,
+                "carriedOver": 0,
+                "removed": 0,
+                "protected": 0,
+            }
+
+            for item in normalized["items"]:
+                key = item["sourceKey"]
+                action = action_by_key[key]
+                action_name = action["action"]
+                row = existing_by_key.get(key)
+                if action_name == "create":
+                    todo_cursor = conn.execute(
+                        """
+                        INSERT INTO todos(
+                          owner_user_id, client_id, title, note, urgency,
+                          repeat_rule, reminder_minutes, due_at, done, done_at,
+                          deleted_at, archived_at, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, 'none', NULL, ?, 0, NULL, NULL, NULL, ?, ?)
+                        """,
+                        (
+                            user_id,
+                            secrets.token_urlsafe(18),
+                            item["title"],
+                            item["note"],
+                            item["urgency"],
+                            item["dueAt"],
+                            now,
+                            now,
+                        ),
+                    )
+                    todo_id = int(todo_cursor.lastrowid)
+                    result_counts["created"] += 1
+                elif action_name == "carryover":
+                    row = _prior_item_row(
+                        conn,
+                        user_id,
+                        normalized["source"],
+                        normalized["planDate"],
+                        key,
+                    )
+                    todo_id = int(row["todo_id"])
+                    protected = set(action["protectedFields"])
+                    _apply_todo_fields(conn, user_id, row, item, protected, now)
+                    result_counts["carriedOver"] += 1
+                else:
+                    todo_id = int(row["todo_id"])
+                    protected = set(action["protectedFields"])
+                    if action_name in ("update", "protected"):
+                        _apply_todo_fields(conn, user_id, row, item, protected, now)
+                    if action_name == "update":
+                        result_counts["updated"] += 1
+                    elif action_name == "protected":
+                        result_counts["protected"] += 1
+                    else:
+                        result_counts["kept"] += 1
+
+                if existing_by_key.get(key) is None:
+                    conn.execute(
+                        """
+                        INSERT INTO daily_plan_items(
+                          daily_plan_id, source_key, todo_id, title, note,
+                          urgency, due_at, planned_start, planned_minutes,
+                          state, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                        """,
+                        (
+                            plan_id,
+                            key,
+                            todo_id,
+                            item["title"],
+                            item["note"],
+                            item["urgency"],
+                            item["dueAt"],
+                            item["plannedStart"],
+                            item["plannedMinutes"],
+                            now,
+                            now,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE daily_plan_items
+                        SET todo_id = ?, title = ?, note = ?, urgency = ?,
+                            due_at = ?, planned_start = ?, planned_minutes = ?,
+                            state = 'active', updated_at = ?
+                        WHERE daily_plan_id = ? AND source_key = ?
+                        """,
+                        (
+                            todo_id,
+                            item["title"],
+                            item["note"],
+                            item["urgency"],
+                            item["dueAt"],
+                            item["plannedStart"],
+                            item["plannedMinutes"],
+                            now,
+                            plan_id,
+                            key,
+                        ),
+                    )
+
+            for action in preview["actions"]:
+                if action["action"] == "remove":
+                    conn.execute(
+                        """
+                        UPDATE daily_plan_items
+                        SET state = 'removed', updated_at = ?
+                        WHERE daily_plan_id = ? AND source_key = ?
+                        """,
+                        (now, plan_id, action["sourceKey"]),
+                    )
+                    result_counts["removed"] += 1
+
+            return {
+                "applied": True,
+                "idempotent": False,
+                "plan": preview["plan"],
+                "counts": result_counts,
+                "items": serialize_daily_plan_items(conn, plan_id),
+            }
+
+
+def serialize_daily_plan_items(
+    conn: sqlite3.Connection, plan_id: int
+) -> list[dict[str, Any]]:
+    rows = _plan_item_rows(conn, plan_id)
+    return [
+        {
+            "sourceKey": row["source_key"],
+            "title": row["title"],
+            "note": row["note"],
+            "urgency": int(row["urgency"]),
+            "dueAt": row["due_at"],
+            "plannedStart": row["planned_start"],
+            "plannedMinutes": int(row["planned_minutes"]),
+            "state": row["state"],
+            "todo": (
+                {
+                    "id": int(row["todo_id"]),
+                    "clientId": row["todo_client_id"],
+                    "title": row["todo_title"],
+                    "done": bool(row["todo_done"]),
+                    "doneAt": row["todo_done_at"],
+                    "deletedAt": row["todo_deleted_at"],
+                    "archivedAt": row["todo_archived_at"],
+                }
+                if row["todo_id"] is not None and row["todo_owner_user_id"] is not None
+                else None
+            ),
+        }
+        for row in rows
+    ]
+
+
+def get_codex_plan(
+    conn: sqlite3.Connection,
+    user_id: int,
+    source: str,
+    plan_date: str,
+) -> dict[str, Any]:
+    # Reuse request validation for date/source without accepting loose values.
+    source = _plan_text(source, "source", 32)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", plan_date):
+        raise _invalid_plan("date must use YYYY-MM-DD")
+    try:
+        datetime.strptime(plan_date, "%Y-%m-%d")
+    except ValueError as exc:
+        raise _invalid_plan("date is invalid") from exc
+
+    row = _plan_row(conn, user_id, source, plan_date)
+    candidates = _carryover_candidates(conn, user_id, source, plan_date, set())
+    if not row:
+        return {
+            "plan": None,
+            "carryoverCandidates": candidates,
+            "contextText": f"{plan_date} 尚未确认 Codex 日计划。",
+        }
+    items = serialize_daily_plan_items(conn, int(row["id"]))
+    active_minutes = sum(
+        item["plannedMinutes"] for item in items if item["state"] == "active"
+    )
+    plan = {
+        "source": row["source"],
+        "planDate": row["plan_date"],
+        "revision": row["revision"],
+        "contentHash": row["content_hash"],
+        "capacityMinutes": int(row["capacity_minutes"]),
+        "plannedMinutes": active_minutes,
+        "items": items,
+    }
+    lines = [
+        f"计划日期：{plan_date}",
+        f"修订：{row['revision']}",
+        f"容量：{active_minutes}/{int(row['capacity_minutes'])} 分钟",
+        "当前计划：",
+    ]
+    for item in items:
+        todo = item["todo"] or {}
+        status = "已移出" if item["state"] == "removed" else (
+            "已关闭" if todo.get("done") or todo.get("deletedAt") or todo.get("archivedAt") else "待执行"
+        )
+        time_text = item["plannedStart"] or "未定时"
+        lines.append(
+            f"- [{status}] {time_text} {item['plannedMinutes']} 分钟 | "
+            f"{item['sourceKey']} | {todo.get('title') or item['title']}"
+        )
+    if candidates:
+        lines.append("待确认顺延：")
+        for candidate in candidates:
+            lines.append(
+                f"- {candidate['sourceKey']} | {candidate['title']} | "
+                f"{candidate['plannedMinutes']} 分钟"
+            )
+    return {
+        "plan": plan,
+        "carryoverCandidates": candidates,
+        "contextText": "\n".join(lines),
+    }
 
 
 MIME_TYPES = {
@@ -1814,6 +2757,18 @@ class Handler(BaseHTTPRequestHandler):
         self._send_file_head(candidate)
 
     def _handle_api(self, method: str, path: str, query: dict[str, list[str]]) -> None:
+        # The local server intentionally shares one SQLite connection. Serialize
+        # whole API requests so no second request can accidentally participate in
+        # another request's explicit BEGIN/ROLLBACK transaction.
+        if isinstance(DB, sqlite3.Connection):
+            with SQLITE_API_LOCK:
+                self._handle_api_unlocked(method, path, query)
+            return
+        self._handle_api_unlocked(method, path, query)
+
+    def _handle_api_unlocked(
+        self, method: str, path: str, query: dict[str, list[str]]
+    ) -> None:
         try:
             if method == "GET" and path == "/api/health":
                 code, obj = json_ok({"time": _utc_now_iso(), "version": APP_VERSION})
@@ -1885,6 +2840,7 @@ class Handler(BaseHTTPRequestHandler):
                     {
                         "uid": user_id,
                         "email": email,
+                        "ver": 0,
                         "exp": int(time.time()) + TOKEN_TTL_SECONDS,
                     }
                 )
@@ -1898,7 +2854,10 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 email = normalize_email(str(body.get("email", "")))
                 password = str(body.get("password", ""))
-                row = DB.execute("SELECT id, email, pw_salt, pw_hash FROM users WHERE email = ?", (email,)).fetchone()
+                row = DB.execute(
+                    "SELECT id, email, pw_salt, pw_hash, session_version FROM users WHERE email = ?",
+                    (email,),
+                ).fetchone()
                 if not row:
                     self._send_json(*json_error(401, "invalid credentials"))
                     return
@@ -1913,6 +2872,7 @@ class Handler(BaseHTTPRequestHandler):
                     {
                         "uid": user_id,
                         "email": email,
+                        "ver": int(row["session_version"] or 0),
                         "exp": int(time.time()) + TOKEN_TTL_SECONDS,
                     }
                 )
@@ -1926,46 +2886,31 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 email = normalize_email(str(body.get("email", "")))
                 row = DB.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
-                print(
-                    f"[password-reset] request received. email={email or '-'} "
-                    f"accountFound={bool(row)} smtp={_smtp_status_for_log()}",
-                    flush=True,
-                )
+                generic_response = {
+                    "accepted": True,
+                    "message": "如果邮箱存在，重置邮件会在几分钟内发送。",
+                }
+                print("[password-reset] request received.", flush=True)
                 if row:
                     now_dt = datetime.now(timezone.utc).replace(microsecond=0)
-                    cooldown = _recent_password_reset_request(int(row["id"]), now_dt)
-                    if cooldown:
-                        print(f"[password-reset] rate limited. email={email} retryAfter={cooldown}", flush=True)
-                        self._send_json(429, {"ok": False, "error": f"please wait {cooldown}s", "retryAfter": cooldown})
-                        return
                     token = secrets.token_urlsafe(32)
                     code = f"{secrets.randbelow(1_000_000):06d}"
-                    now = now_dt.isoformat()
-                    expires_at = (now_dt + timedelta(seconds=RESET_TOKEN_TTL_SECONDS)).isoformat()
-                    DB.execute(
-                        """
-                        INSERT INTO password_reset_tokens(user_id, token_hash, code, expires_at, used_at, created_at)
-                        VALUES (?, ?, ?, ?, NULL, ?)
-                        """,
-                        (int(row["id"]), _hash_reset_token(token), code, expires_at, now),
+                    created = _create_password_reset_credential(
+                        DB, int(row["id"]), now_dt, token, code
                     )
-                    proto = "https" if self.headers.get("X-Forwarded-Proto") == "https" else "http"
-                    host = self.headers.get("Host", "")
-                    reset_url = f"{proto}://{host}/?resetToken={token}&email={email}" if host else token
-                    try:
-                        sent = _send_reset_email(email, reset_url, code)
-                    except Exception as exc:
-                        print(f"[password-reset] SMTP send failed. email={email} error={exc}", flush=True)
-                        sent = False
-                    message = "如果邮箱存在，重置邮件会在几分钟内发送。"
-                    if not _smtp_configured():
-                        message = "服务器未配置 SMTP，验证码已写入服务器日志。"
-                    print(f"[password-reset] response. email={email} sent={sent} smtpConfigured={_smtp_configured()}", flush=True)
-                    self._send_json(*json_ok({"sent": sent, "smtpConfigured": _smtp_configured(), "message": message}))
-                    return
-                # Do not reveal whether the account exists.
-                print(f"[password-reset] ignored unknown account. email={email or '-'}", flush=True)
-                self._send_json(*json_ok({"sent": False, "smtpConfigured": _smtp_configured(), "message": "如果邮箱存在，重置邮件会在几分钟内发送。"}))
+                    if created:
+                        reset_url = _password_reset_url(token, email)
+                        try:
+                            _send_reset_email(email, reset_url, code)
+                        except Exception as exc:
+                            print(
+                                f"[password-reset] SMTP send failed ({type(exc).__name__}).",
+                                flush=True,
+                            )
+                # The response and observable status stay identical for known,
+                # unknown, sent, unsent, and rate-limited requests.
+                print("[password-reset] response.", flush=True)
+                self._send_json(*json_ok(generic_response))
                 return
 
             if method == "POST" and path == "/api/password/forgot/confirm":
@@ -1985,33 +2930,84 @@ class Handler(BaseHTTPRequestHandler):
                 if not user_row:
                     self._send_json(*json_error(400, "invalid or expired reset token"))
                     return
+                user_id = int(user_row["id"])
                 token_hash = _hash_reset_token(token) if token else ""
-                row = DB.execute(
-                    """
-                    SELECT id, user_id, expires_at
-                    FROM password_reset_tokens
-                    WHERE user_id = ?
-                      AND used_at IS NULL
-                      AND (token_hash = ? OR code = ?)
-                    ORDER BY id DESC
-                    LIMIT 1
-                    """,
-                    (int(user_row["id"]), token_hash, code),
-                ).fetchone()
-                if not row:
+                code_hash = _hash_reset_token(f"code:{code}") if code else ""
+                succeeded = False
+                with PLAN_APPLY_LOCK:
+                    with _database_atomic(DB):
+                        advisory_lock = getattr(DB, "advisory_xact_lock", None)
+                        if callable(advisory_lock):
+                            advisory_lock("password-reset", user_id)
+                        row = DB.execute(
+                            """
+                            SELECT id, user_id, expires_at, failed_attempts
+                            FROM password_reset_tokens
+                            WHERE user_id = ?
+                              AND used_at IS NULL
+                              AND (token_hash = ? OR code = ?)
+                            ORDER BY id DESC
+                            LIMIT 1
+                            """,
+                            (user_id, token_hash, code_hash),
+                        ).fetchone()
+                        now_dt = datetime.now(timezone.utc)
+                        if row:
+                            try:
+                                expires = datetime.fromisoformat(
+                                    str(row["expires_at"]).replace("Z", "+00:00")
+                                )
+                            except ValueError:
+                                expires = datetime.fromtimestamp(0, timezone.utc)
+                            if int(row["failed_attempts"] or 0) < 5 and now_dt <= expires:
+                                update_user_password(user_id, new_password)
+                                now = _utc_now_iso()
+                                DB.execute(
+                                    "UPDATE users SET session_version = session_version + 1 WHERE id = ?",
+                                    (user_id,),
+                                )
+                                DB.execute(
+                                    """
+                                    UPDATE password_reset_tokens
+                                    SET used_at = ?
+                                    WHERE user_id = ? AND used_at IS NULL
+                                    """,
+                                    (now, user_id),
+                                )
+                                succeeded = True
+                        else:
+                            # Count failures against the newest active credential.
+                            # Five misses consume it, bounding online code guesses.
+                            active = DB.execute(
+                                """
+                                SELECT id, expires_at, failed_attempts
+                                FROM password_reset_tokens
+                                WHERE user_id = ? AND used_at IS NULL
+                                ORDER BY id DESC
+                                LIMIT 1
+                                """,
+                                (user_id,),
+                            ).fetchone()
+                            if active:
+                                try:
+                                    active_expires = datetime.fromisoformat(
+                                        str(active["expires_at"]).replace("Z", "+00:00")
+                                    )
+                                except ValueError:
+                                    active_expires = datetime.fromtimestamp(0, timezone.utc)
+                                attempts = int(active["failed_attempts"] or 0) + 1
+                                used_at = _utc_now_iso() if attempts >= 5 or now_dt > active_expires else None
+                                DB.execute(
+                                    """
+                                    UPDATE password_reset_tokens
+                                    SET failed_attempts = ?, used_at = ?
+                                    WHERE id = ? AND user_id = ?
+                                    """,
+                                    (attempts, used_at, int(active["id"]), user_id),
+                                )
+                if not succeeded:
                     self._send_json(*json_error(400, "invalid or expired reset token"))
                     return
-                try:
-                    expires = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
-                except ValueError:
-                    self._send_json(*json_error(400, "invalid or expired reset token"))
-                    return
-                if datetime.now(timezone.utc) > expires:
-                    self._send_json(*json_error(400, "invalid or expired reset token"))
-                    return
-                update_user_password(int(row["user_id"]), new_password)
-                now = _utc_now_iso()
-                DB.execute("UPDATE password_reset_tokens SET used_at = ? WHERE id = ?", (now, int(row["id"])))
                 self._send_json(*json_ok({}))
                 return
 
@@ -2022,6 +3018,48 @@ class Handler(BaseHTTPRequestHandler):
 
             if method == "GET" and path == "/api/me":
                 self._send_json(*json_ok({"user": {"id": user.id, "email": user.email}}))
+                return
+
+            if method == "POST" and path == "/api/planning/codex/preview":
+                body, err = parse_json_body(self)
+                if err:
+                    self._send_json(*_invalid_plan(err).response())
+                    return
+                try:
+                    preview = preview_codex_plan(DB, user.id, body)
+                except PlanRequestError as exc:
+                    self._send_json(*exc.response())
+                    return
+                public_preview = {
+                    key: value
+                    for key, value in preview.items()
+                    if not key.startswith("_")
+                }
+                self._send_json(*json_ok(public_preview))
+                return
+
+            if method == "POST" and path == "/api/planning/codex/apply":
+                body, err = parse_json_body(self)
+                if err:
+                    self._send_json(*_invalid_plan(err).response())
+                    return
+                try:
+                    result = apply_codex_plan(DB, user.id, body)
+                except PlanRequestError as exc:
+                    self._send_json(*exc.response())
+                    return
+                self._send_json(*json_ok(result))
+                return
+
+            if method == "GET" and path == "/api/planning/codex":
+                plan_date = str((query.get("date") or [""])[0]).strip()
+                source = str((query.get("source") or ["codex"])[0]).strip()
+                try:
+                    result = get_codex_plan(DB, user.id, source, plan_date)
+                except PlanRequestError as exc:
+                    self._send_json(*exc.response())
+                    return
+                self._send_json(*json_ok(result))
                 return
 
             if method == "POST" and path == "/api/records/organize":

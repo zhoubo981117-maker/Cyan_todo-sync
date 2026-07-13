@@ -93,6 +93,16 @@ const API = {
   reviewSummary(days = 7) {
     return this.request(`/api/review/summary?days=${encodeURIComponent(String(days))}`, { method: "GET" });
   },
+  previewCodexPlan(plan) {
+    return this.request("/api/planning/codex/preview", { method: "POST", body: JSON.stringify(plan) });
+  },
+  applyCodexPlan(plan) {
+    return this.request("/api/planning/codex/apply", { method: "POST", body: JSON.stringify(plan) });
+  },
+  getCodexPlan(date, source = "codex") {
+    const params = new URLSearchParams({ date, source });
+    return this.request(`/api/planning/codex?${params.toString()}`, { method: "GET" });
+  },
   listTodos() {
     return this.request("/api/todos", { method: "GET" });
   },
@@ -238,6 +248,18 @@ const els = {
   reviewResult: document.getElementById("reviewResult"),
   dailyPlanMsg: document.getElementById("dailyPlanMsg"),
   dailyPlanResult: document.getElementById("dailyPlanResult"),
+  codexPlanDate: document.getElementById("codexPlanDate"),
+  codexPlanRevision: document.getElementById("codexPlanRevision"),
+  codexPlanCapacity: document.getElementById("codexPlanCapacity"),
+  codexPlanBaseRevision: document.getElementById("codexPlanBaseRevision"),
+  codexPlanLines: document.getElementById("codexPlanLines"),
+  btnCodexPlanPreview: document.getElementById("btnCodexPlanPreview"),
+  btnCodexPlanApply: document.getElementById("btnCodexPlanApply"),
+  btnCodexPlanLoad: document.getElementById("btnCodexPlanLoad"),
+  btnCopyCodexContext: document.getElementById("btnCopyCodexContext"),
+  codexPlanMsg: document.getElementById("codexPlanMsg"),
+  codexPlanPreview: document.getElementById("codexPlanPreview"),
+  codexCurrentPlan: document.getElementById("codexCurrentPlan"),
   todoList: document.getElementById("todoList"),
   todoTpl: document.getElementById("todoTpl"),
   subTpl: document.getElementById("subTpl"),
@@ -259,6 +281,10 @@ let reminderTimer = null;
 let calendarExpanded = false;
 let currentOverdueIds = [];
 let resetCooldownTimer = null;
+let currentCodexPlan = null;
+let currentCodexContextText = "";
+let pendingCodexPlanPayload = null;
+let pendingCodexPlanPreview = null;
 
 function setMsg(el, s, kind = "info") {
   el.textContent = s || "";
@@ -625,6 +651,7 @@ function showSecurityPanel(kind) {
 
 async function bootstrap() {
   initDueDefaults();
+  initCodexPlanDefaults();
   updateNotificationStatus();
   await loadVersionInfo();
   const token = localStorage.getItem("todo_token");
@@ -649,6 +676,10 @@ function showAuth() {
   els.btnSecurity.classList.add("hidden");
   els.whoami.textContent = "账号：未登录";
   todoStats = { active: 0, archived: 0, total: 0 };
+  currentCodexPlan = null;
+  currentCodexContextText = "";
+  invalidateCodexPlanPreview();
+  if (els.btnCopyCodexContext) els.btnCopyCodexContext.disabled = true;
   updateTaskStats();
   setMsg(els.authMsg, "");
 }
@@ -662,7 +693,8 @@ function showApp(user) {
   setMsg(els.appMsg, "");
 }
 
-async function refresh() {
+async function refresh({ preserveCodexPreview = false } = {}) {
+  if (!preserveCodexPreview) invalidateCodexPlanPreview();
   setMsg(els.appMsg, "同步中...");
   const data = await API.listTodos();
   currentTodos = data.todos || [];
@@ -672,6 +704,7 @@ async function refresh() {
   renderCalendar();
   await refreshPlanningOverview();
   await refreshRecords();
+  await refreshCurrentCodexPlan();
   scheduleReminderCheck();
   setMsg(els.appMsg, `已同步：${new Date().toLocaleTimeString()}`);
 }
@@ -1274,10 +1307,14 @@ async function saveAiDrafts() {
 function renderDailyPlan(plan, todoCount) {
   const items = Array.isArray(plan.items) ? plan.items : [];
   els.dailyPlanResult.classList.remove("hidden");
-  els.dailyPlanResult.innerHTML = "";
+  els.dailyPlanResult.textContent = "";
   const head = document.createElement("div");
   head.className = "daily-plan-head";
-  head.innerHTML = `<strong>${plan.date || "今日计划"}</strong><span>${todoCount || 0} 个未完成任务参与整理</span>`;
+  const title = document.createElement("strong");
+  title.textContent = plan.date || "今日计划";
+  const count = document.createElement("span");
+  count.textContent = `${todoCount || 0} 个未完成任务参与整理`;
+  head.append(title, count);
   els.dailyPlanResult.appendChild(head);
   if (plan.summary) {
     const summary = document.createElement("div");
@@ -1297,12 +1334,382 @@ function renderDailyPlan(plan, todoCount) {
   items.forEach((item) => {
     const row = document.createElement("div");
     row.className = "daily-plan-item";
-    const time = item.time ? `<span class="badge due">${item.time}</span>` : "";
-    const ids = Array.isArray(item.todoIds) && item.todoIds.length ? `<small>关联任务：${item.todoIds.join(", ")}</small>` : "";
-    row.innerHTML = `${time}<div>${item.text || ""}</div>${ids}`;
+    if (item.time) {
+      const time = document.createElement("span");
+      time.className = "badge due";
+      time.textContent = item.time;
+      row.appendChild(time);
+    }
+    const text = document.createElement("div");
+    text.textContent = item.text || "";
+    row.appendChild(text);
+    if (Array.isArray(item.todoIds) && item.todoIds.length) {
+      const ids = document.createElement("small");
+      ids.textContent = `关联任务：${item.todoIds.join(", ")}`;
+      row.appendChild(ids);
+    }
     list.appendChild(row);
   });
   els.dailyPlanResult.appendChild(list);
+}
+
+const codexActionLabels = {
+  create: "新增",
+  update: "更新",
+  keep: "保留",
+  carryover: "顺延",
+  remove: "移出",
+  protected: "受保护",
+  conflict: "冲突",
+};
+
+const codexStateLabels = {
+  active: "进行中",
+  completed: "已完成",
+  done: "已完成",
+  archived: "已归档",
+  deleted: "已删除",
+  removed: "已移出计划",
+};
+
+function codexTextElement(tag, className, value) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.textContent = String(value ?? "");
+  return node;
+}
+
+function initCodexPlanDefaults() {
+  if (!els.codexPlanDate) return;
+  const today = dateToInputValue(new Date());
+  if (!els.codexPlanDate.value) els.codexPlanDate.value = today;
+  if (!els.codexPlanRevision.value) els.codexPlanRevision.value = `${today}-v1`;
+  if (!els.codexPlanCapacity.value) els.codexPlanCapacity.value = "120";
+  els.btnCodexPlanApply.disabled = true;
+}
+
+function invalidateCodexPlanPreview(message = "") {
+  pendingCodexPlanPayload = null;
+  pendingCodexPlanPreview = null;
+  els.btnCodexPlanApply.disabled = true;
+  els.codexPlanPreview.textContent = "";
+  els.codexPlanPreview.classList.add("hidden");
+  if (message) setMsg(els.codexPlanMsg, message, "error");
+}
+
+function parseCodexPlanLines(rawValue) {
+  const lines = String(rawValue || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) throw new Error("请至少输入一行计划。");
+  if (lines.length > 20) throw new Error("单份计划最多 20 项。");
+
+  const seenKeys = new Set();
+  return lines.map((line, index) => {
+    const lineNumber = index + 1;
+    const parts = line.split("|").map((part) => part.trim());
+    if (parts.length < 5) {
+      throw new Error(`第 ${lineNumber} 行格式不完整，应为 sourceKey | HH:MM | minutes | urgency | title | note。`);
+    }
+    const sourceKey = parts[0];
+    const rawStart = parts[1];
+    const rawMinutes = parts[2];
+    const rawUrgency = parts[3];
+    const title = parts[4];
+    const note = parts.slice(5).join("|").trim();
+    const plannedStart = rawStart && rawStart !== "-" ? rawStart : null;
+    const plannedMinutes = Number(rawMinutes);
+    const urgency = Number(rawUrgency);
+
+    if (!sourceKey) throw new Error(`第 ${lineNumber} 行缺少 sourceKey。`);
+    if (seenKeys.has(sourceKey)) throw new Error(`第 ${lineNumber} 行的 sourceKey 与前文重复。`);
+    seenKeys.add(sourceKey);
+    if (plannedStart && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(plannedStart)) {
+      throw new Error(`第 ${lineNumber} 行的时间必须为 HH:MM，留空请写 -。`);
+    }
+    if (!Number.isInteger(plannedMinutes) || plannedMinutes < 5 || plannedMinutes > 480) {
+      throw new Error(`第 ${lineNumber} 行的 minutes 必须是 5–480 的整数。`);
+    }
+    if (!Number.isInteger(urgency) || urgency < 0 || urgency > 3) {
+      throw new Error(`第 ${lineNumber} 行的 urgency 必须是 0–3 的整数。`);
+    }
+    if (!title) throw new Error(`第 ${lineNumber} 行缺少标题。`);
+
+    return {
+      sourceKey,
+      title,
+      note,
+      urgency,
+      plannedStart,
+      plannedMinutes,
+      dueAt: null,
+    };
+  });
+}
+
+function buildCodexPlanPayload() {
+  const planDate = (els.codexPlanDate.value || "").trim();
+  const revision = (els.codexPlanRevision.value || "").trim();
+  const capacityMinutes = Number(els.codexPlanCapacity.value);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(planDate)) throw new Error("请选择有效的计划日期。");
+  if (!revision) throw new Error("请输入修订号。");
+  if (!Number.isInteger(capacityMinutes) || capacityMinutes < 30 || capacityMinutes > 720) {
+    throw new Error("当天容量必须是 30–720 的整数分钟。");
+  }
+  const baseRevision = currentCodexPlan && currentCodexPlan.planDate === planDate
+    ? currentCodexPlan.revision || null
+    : null;
+  return {
+    source: "codex",
+    planDate,
+    revision,
+    baseRevision,
+    capacityMinutes,
+    items: parseCodexPlanLines(els.codexPlanLines.value),
+  };
+}
+
+function renderCodexUsage(container, plan, statusText) {
+  const head = document.createElement("div");
+  head.className = "codex-plan-result-head";
+  const identity = document.createElement("div");
+  identity.appendChild(codexTextElement("strong", "", plan.planDate || "Codex 日计划"));
+  identity.appendChild(codexTextElement("span", "", `修订：${plan.revision || "—"}`));
+  head.appendChild(identity);
+  head.appendChild(codexTextElement("span", "codex-plan-status", statusText));
+  container.appendChild(head);
+
+  const planned = Number(plan.plannedMinutes || 0);
+  const capacity = Number(plan.capacityMinutes || 0);
+  const remaining = Number.isFinite(Number(plan.remainingMinutes))
+    ? Number(plan.remainingMinutes)
+    : capacity - planned;
+  const usage = document.createElement("div");
+  usage.className = `codex-plan-usage${remaining < 0 ? " over" : ""}`;
+  usage.appendChild(codexTextElement("strong", "", `${planned}/${capacity} 分钟`));
+  usage.appendChild(codexTextElement("span", "", remaining >= 0 ? `剩余 ${remaining} 分钟` : `超出 ${Math.abs(remaining)} 分钟`));
+  container.appendChild(usage);
+}
+
+function renderCodexCounts(container, counts) {
+  const labels = [
+    ["create", "新增"],
+    ["update", "更新"],
+    ["keep", "保留"],
+    ["carryover", "顺延"],
+    ["remove", "移出"],
+    ["protected", "受保护"],
+    ["conflict", "冲突"],
+  ];
+  const list = document.createElement("div");
+  list.className = "codex-plan-counts";
+  labels.forEach(([key, label]) => {
+    const value = Number(counts?.[key] || 0);
+    const item = document.createElement("span");
+    item.appendChild(codexTextElement("strong", "", value));
+    item.appendChild(document.createTextNode(label));
+    list.appendChild(item);
+  });
+  container.appendChild(list);
+}
+
+function renderCodexActionList(container, title, actions, kind = "action") {
+  const section = document.createElement("section");
+  section.className = "codex-plan-section";
+  const heading = document.createElement("div");
+  heading.className = "codex-plan-section-title";
+  heading.appendChild(codexTextElement("strong", "", title));
+  heading.appendChild(codexTextElement("span", "", actions.length));
+  section.appendChild(heading);
+
+  if (!actions.length) {
+    section.appendChild(codexTextElement("div", "msg", kind === "carryover" ? "没有待确认顺延项。" : "没有项目变化。"));
+    container.appendChild(section);
+    return;
+  }
+
+  const list = document.createElement("div");
+  list.className = "codex-plan-item-list";
+  actions.forEach((action) => {
+    const row = document.createElement("div");
+    row.className = "codex-plan-item";
+    const labelKey = kind === "carryover" ? "carryover" : String(action.action || "keep");
+    const label = codexActionLabels[labelKey] || labelKey;
+    row.appendChild(codexTextElement("span", "codex-plan-action", label));
+    const body = document.createElement("div");
+    body.appendChild(codexTextElement("strong", "", action.title || action.sourceKey || "未命名计划项"));
+    const meta = [action.sourceKey, action.plannedStart, action.plannedMinutes ? `${action.plannedMinutes} 分钟` : ""]
+      .filter(Boolean)
+      .join(" · ");
+    if (meta) body.appendChild(codexTextElement("span", "", meta));
+    if (action.note) body.appendChild(codexTextElement("small", "", action.note));
+    const protectedFields = Array.isArray(action.protectedFields) ? action.protectedFields : [];
+    if (protectedFields.length) {
+      body.appendChild(codexTextElement("small", "codex-plan-protected", `已保护字段：${protectedFields.join("、")}`));
+    }
+    row.appendChild(body);
+    list.appendChild(row);
+  });
+  section.appendChild(list);
+  container.appendChild(section);
+}
+
+function renderCodexPlanPreview(data) {
+  const plan = data.plan || {};
+  const actions = Array.isArray(data.actions) ? data.actions : [];
+  const candidates = Array.isArray(data.carryoverCandidates) ? data.carryoverCandidates : [];
+  els.codexPlanPreview.textContent = "";
+  els.codexPlanPreview.classList.remove("hidden");
+  const status = data.alreadyApplied ? "已应用，可安全重试" : (data.canApply ? "可以应用" : "暂不可应用");
+  renderCodexUsage(els.codexPlanPreview, plan, status);
+  renderCodexCounts(els.codexPlanPreview, data.counts || {});
+  renderCodexActionList(els.codexPlanPreview, "计划变化", actions);
+  renderCodexActionList(els.codexPlanPreview, "待确认顺延", candidates, "carryover");
+}
+
+function codexTodoState(item) {
+  const todo = item.todo || {};
+  if (todo.deletedAt) return "deleted";
+  if (todo.archivedAt) return "archived";
+  if (todo.done) return "completed";
+  return item.state || "active";
+}
+
+function renderCurrentCodexPlan(data) {
+  currentCodexPlan = data.plan || null;
+  currentCodexContextText = typeof data.contextText === "string" ? data.contextText : "";
+  els.btnCopyCodexContext.disabled = !currentCodexContextText;
+  els.codexCurrentPlan.textContent = "";
+
+  if (!currentCodexPlan) {
+    els.codexPlanBaseRevision.textContent = "当前基线：首次计划（空）";
+    els.codexCurrentPlan.appendChild(codexTextElement("div", "msg empty-codex-plan", data.contextText || "当天尚未确认 Codex 日计划。"));
+    return;
+  }
+
+  els.codexPlanBaseRevision.textContent = `当前基线：${currentCodexPlan.revision || "—"}`;
+  renderCodexUsage(els.codexCurrentPlan, currentCodexPlan, "已确认");
+  const items = Array.isArray(currentCodexPlan.items) ? currentCodexPlan.items : [];
+  const itemRows = items.map((item) => ({
+    sourceKey: item.sourceKey,
+    title: item.todo?.title || item.title,
+    note: item.note,
+    plannedStart: item.plannedStart,
+    plannedMinutes: item.plannedMinutes,
+    action: codexStateLabels[codexTodoState(item)] || codexTodoState(item),
+  }));
+  renderCodexActionList(els.codexCurrentPlan, "执行项", itemRows);
+  const candidates = Array.isArray(data.carryoverCandidates) ? data.carryoverCandidates : [];
+  renderCodexActionList(els.codexCurrentPlan, "待确认顺延", candidates, "carryover");
+
+  if (currentCodexContextText) {
+    const details = document.createElement("details");
+    details.className = "codex-context-preview";
+    details.appendChild(codexTextElement("summary", "", "查看复制内容"));
+    details.appendChild(codexTextElement("pre", "", currentCodexContextText));
+    els.codexCurrentPlan.appendChild(details);
+  }
+}
+
+async function refreshCurrentCodexPlan({ showMessage = false } = {}) {
+  const date = (els.codexPlanDate.value || "").trim();
+  if (!date || !localStorage.getItem("todo_token")) return;
+  els.btnCodexPlanLoad.disabled = true;
+  els.btnCopyCodexContext.disabled = true;
+  if (showMessage) setMsg(els.codexPlanMsg, "正在读取当前计划...");
+  try {
+    const data = await API.getCodexPlan(date);
+    renderCurrentCodexPlan(data);
+    if (showMessage) setMsg(els.codexPlanMsg, "当前计划已更新。");
+  } catch (e) {
+    currentCodexPlan = null;
+    currentCodexContextText = "";
+    els.btnCopyCodexContext.disabled = true;
+    els.codexPlanBaseRevision.textContent = "当前基线：读取失败";
+    els.codexCurrentPlan.textContent = "";
+    els.codexCurrentPlan.appendChild(codexTextElement("div", "msg", e.message));
+    setMsg(els.codexPlanMsg, e.message, "error");
+  } finally {
+    els.btnCodexPlanLoad.disabled = false;
+  }
+}
+
+async function previewCodexPlan() {
+  invalidateCodexPlanPreview();
+  els.btnCodexPlanPreview.disabled = true;
+  setMsg(els.codexPlanMsg, "正在预览，不会写入待办...");
+  try {
+    const payload = buildCodexPlanPayload();
+    const data = await API.previewCodexPlan(payload);
+    pendingCodexPlanPayload = payload;
+    pendingCodexPlanPreview = data;
+    renderCodexPlanPreview(data);
+    els.btnCodexPlanApply.disabled = !data.canApply;
+    setMsg(els.codexPlanMsg, data.canApply ? "预览完成，请核对变化后确认应用。" : "预览完成，但当前计划不可应用。", data.canApply ? "info" : "error");
+  } catch (e) {
+    invalidateCodexPlanPreview();
+    setMsg(els.codexPlanMsg, e.message, "error");
+  } finally {
+    els.btnCodexPlanPreview.disabled = false;
+  }
+}
+
+function codexApplySummary(data) {
+  const counts = data.counts || {};
+  return [
+    `新增 ${Number(counts.created || 0)}`,
+    `更新 ${Number(counts.updated || 0)}`,
+    `保留 ${Number(counts.kept || 0)}`,
+    `顺延 ${Number(counts.carriedOver || 0)}`,
+    `受保护 ${Number(counts.protected || 0)}`,
+  ].join(" · ");
+}
+
+async function applyCodexPlan() {
+  if (!pendingCodexPlanPayload || !pendingCodexPlanPreview?.canApply) {
+    setMsg(els.codexPlanMsg, "输入已变化或尚未预览，请重新预览。", "error");
+    els.btnCodexPlanApply.disabled = true;
+    return;
+  }
+  els.btnCodexPlanApply.disabled = true;
+  els.btnCodexPlanPreview.disabled = true;
+  setMsg(els.codexPlanMsg, "正在确认应用...");
+  try {
+    const data = await API.applyCodexPlan(pendingCodexPlanPayload);
+    setMsg(els.codexPlanMsg, `${data.idempotent ? "幂等确认完成" : "计划已应用"}：${codexApplySummary(data)}`);
+    await refresh({ preserveCodexPreview: true });
+  } catch (e) {
+    invalidateCodexPlanPreview("应用失败，请重新预览。");
+    setMsg(els.codexPlanMsg, e.message, "error");
+  } finally {
+    els.btnCodexPlanPreview.disabled = false;
+    els.btnCodexPlanApply.disabled = !(pendingCodexPlanPayload && pendingCodexPlanPreview?.canApply);
+  }
+}
+
+async function copyCodexContext() {
+  if (!currentCodexContextText) {
+    setMsg(els.codexPlanMsg, "当前没有可复制的计划上下文。", "error");
+    return;
+  }
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(currentCodexContextText);
+    } else {
+      const input = document.createElement("textarea");
+      input.value = currentCodexContextText;
+      input.setAttribute("readonly", "");
+      input.className = "clipboard-fallback";
+      document.body.appendChild(input);
+      input.select();
+      if (!document.execCommand("copy")) throw new Error("浏览器未允许复制");
+      input.remove();
+    }
+    setMsg(els.codexPlanMsg, "当前计划上下文已复制，可直接粘贴给 Codex。");
+  } catch (e) {
+    setMsg(els.codexPlanMsg, `复制失败：${e.message}`, "error");
+  }
 }
 
 function renderPlanningSection(title, items) {
@@ -1635,6 +2042,28 @@ els.recordSelectAll.addEventListener("change", () => {
 });
 els.btnRecordBulkDelete.addEventListener("click", () => bulkDeleteRecords());
 els.btnDailyPlan.addEventListener("click", () => generateDailyPlan());
+const handleCodexPlanInputChanged = (event) => {
+  const hadPreview = Boolean(pendingCodexPlanPayload || pendingCodexPlanPreview);
+  if (event.target === els.codexPlanDate) {
+    currentCodexPlan = null;
+    currentCodexContextText = "";
+    els.btnCopyCodexContext.disabled = true;
+    els.codexPlanBaseRevision.textContent = "当前基线：请读取所选日期";
+  }
+  invalidateCodexPlanPreview(hadPreview ? "输入已变化，请重新预览后再确认。" : "");
+};
+[els.codexPlanDate, els.codexPlanRevision, els.codexPlanCapacity, els.codexPlanLines].forEach((input) => {
+  input.addEventListener("input", handleCodexPlanInputChanged);
+});
+els.codexPlanDate.addEventListener("change", () => refreshCurrentCodexPlan({ showMessage: true }));
+els.btnCodexPlanPreview.addEventListener("click", () => previewCodexPlan());
+els.btnCodexPlanApply.addEventListener("click", () => applyCodexPlan());
+els.btnCodexPlanLoad.addEventListener("click", () => {
+  const hadPreview = Boolean(pendingCodexPlanPayload || pendingCodexPlanPreview);
+  invalidateCodexPlanPreview(hadPreview ? "当前计划已重新读取，请重新预览。" : "");
+  refreshCurrentCodexPlan({ showMessage: true });
+});
+els.btnCopyCodexContext.addEventListener("click", () => copyCodexContext());
 els.btnNaturalAdd.addEventListener("click", () => addNaturalTodo());
 els.naturalInput.addEventListener("keydown", (ev) => {
   if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {

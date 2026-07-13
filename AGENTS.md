@@ -4,7 +4,7 @@
 名词可以保留英文。除非用户明确要求英文，否则归档型内容必须写中文。
 
 如需了解当前功能使用的技术、项目结构、Shell 命令和其他关键上下文，
-优先读取当前 Spec Kit 计划文件：`specs/004-ops-ux-hardening/plan.md`。
+优先读取当前 Spec Kit 计划文件：`specs/006-codex-plan-handoff/plan.md`。
 
 部署相关环境变量（`POSTGRES_URL`、`TODO_SIGNING_SECRET`、版本来源 `TODO_APP_VERSION`/`VERCEL_GIT_COMMIT_SHA`）的中文说明见 `README.md` 的「Vercel / 云部署」一节。
 
