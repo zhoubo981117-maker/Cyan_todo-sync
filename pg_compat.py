@@ -85,20 +85,64 @@ class PgConnection:
     """sqlite3.Connection look-alike backed by a single psycopg connection."""
 
     def __init__(self, dsn: str) -> None:
-        self._conn = psycopg.connect(dsn, autocommit=True, row_factory=dict_row)
+        self._dsn = dsn
         self._lock = threading.RLock()
+        self._transaction_depth = 0
+        self._conn = self._connect()
+
+    def _connect(self):
+        return psycopg.connect(self._dsn, autocommit=True, row_factory=dict_row)
+
+    def _reconnect_locked(self) -> None:
+        old = self._conn
+        try:
+            old.close()
+        except Exception:
+            pass
+        self._conn = self._connect()
+
+    def _ensure_connection_locked(self) -> None:
+        if bool(getattr(self._conn, "closed", False)) or bool(
+            getattr(self._conn, "broken", False)
+        ):
+            if int(getattr(self, "_transaction_depth", 0)) > 0:
+                raise psycopg.OperationalError(
+                    "PostgreSQL connection lost during active transaction"
+                )
+            self._reconnect_locked()
+
+    def ping(self) -> None:
+        """Validate a thawed serverless connection and reconnect once if stale."""
+        with self._lock:
+            self._ensure_connection_locked()
+            try:
+                self._conn.execute("SELECT 1").fetchall()
+            except (psycopg.OperationalError, psycopg.InterfaceError):
+                if int(getattr(self, "_transaction_depth", 0)) > 0:
+                    raise
+                self._reconnect_locked()
+                self._conn.execute("SELECT 1").fetchall()
 
     @contextmanager
     def atomic(self):
         """Serialize one psycopg transaction while allowing nested execute calls."""
         with self._lock:
-            with self._conn.transaction():
-                yield self
+            self._ensure_connection_locked()
+            transaction_conn = self._conn
+            with transaction_conn.transaction():
+                self._transaction_depth = int(
+                    getattr(self, "_transaction_depth", 0)
+                ) + 1
+                try:
+                    yield self
+                finally:
+                    self._transaction_depth -= 1
 
     def advisory_xact_lock(self, *scope: Any) -> None:
         """Serialize a logical resource across Postgres processes for this transaction."""
         lock_scope = "|".join(str(value) for value in scope)
         with self._lock:
+            self._ensure_connection_locked()
             self._conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext(%s))",
                 (lock_scope,),
@@ -106,6 +150,7 @@ class PgConnection:
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> _Result:
         with self._lock:
+            self._ensure_connection_locked()
             return self._execute_locked(sql, tuple(params or ()))
 
     def _execute_locked(self, sql: str, params: tuple) -> _Result:
