@@ -26,6 +26,7 @@ from __future__ import annotations
 import re
 import sqlite3  # reused only for its IntegrityError type
 import threading
+from contextlib import contextmanager
 from typing import Any, Sequence
 
 import psycopg
@@ -63,11 +64,12 @@ def _translate_ddl(sql: str) -> str:
 
 
 class _Result:
-    __slots__ = ("_rows", "lastrowid")
+    __slots__ = ("_rows", "lastrowid", "rowcount")
 
-    def __init__(self, rows: list, lastrowid: Any) -> None:
+    def __init__(self, rows: list, lastrowid: Any, rowcount: int = -1) -> None:
         self._rows = rows
         self.lastrowid = lastrowid
+        self.rowcount = rowcount
 
     def fetchone(self):
         return self._rows[0] if self._rows else None
@@ -84,7 +86,23 @@ class PgConnection:
 
     def __init__(self, dsn: str) -> None:
         self._conn = psycopg.connect(dsn, autocommit=True, row_factory=dict_row)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+
+    @contextmanager
+    def atomic(self):
+        """Serialize one psycopg transaction while allowing nested execute calls."""
+        with self._lock:
+            with self._conn.transaction():
+                yield self
+
+    def advisory_xact_lock(self, *scope: Any) -> None:
+        """Serialize a logical resource across Postgres processes for this transaction."""
+        lock_scope = "|".join(str(value) for value in scope)
+        with self._lock:
+            self._conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                (lock_scope,),
+            ).fetchall()
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> _Result:
         with self._lock:
@@ -98,10 +116,10 @@ class PgConnection:
                 "WHERE table_schema = current_schema() AND table_name = %s",
                 (m.group(1),),
             )
-            return _Result(cur.fetchall(), None)
+            return _Result(cur.fetchall(), None, cur.rowcount)
         if _PRAGMA_ANY.match(sql):
             # e.g. "PRAGMA foreign_keys = ON" -> Postgres enforces FKs anyway.
-            return _Result([], None)
+            return _Result([], None, 0)
 
         query = _translate(sql)
         add_returning = bool(_INSERT.match(sql)) and not _RETURNING.search(sql)
@@ -114,12 +132,12 @@ class PgConnection:
             raise sqlite3.IntegrityError(str(exc)) from exc
 
         if cur.description is None:
-            return _Result([], None)
+            return _Result([], None, cur.rowcount)
         rows = cur.fetchall()
         if add_returning:
             lastrowid = rows[0]["id"] if rows else None
-            return _Result([], lastrowid)
-        return _Result(rows, None)
+            return _Result([], lastrowid, cur.rowcount)
+        return _Result(rows, None, cur.rowcount)
 
     def executescript(self, script: str) -> None:
         body = _translate_ddl(script)

@@ -77,9 +77,10 @@ curl http://127.0.0.1:8787/api/version
 
 ## 密码重置邮件
 
-忘记密码的重置链接在 API 层可以直接使用。若要真正发送邮件，需要为 `todo-sync` 服务配置 SMTP 环境变量：
+忘记密码功能始终返回统一响应，不会暴露邮箱是否已注册。若要真正发送邮件，需要为 `todo-sync` 服务配置可信公开地址和 SMTP 环境变量：
 
 ```bash
+TODO_PUBLIC_BASE_URL=https://todo.example.com
 TODO_SMTP_HOST=smtp.example.com
 TODO_SMTP_PORT=465
 TODO_SMTP_USER=todo@example.com
@@ -87,7 +88,11 @@ TODO_SMTP_PASSWORD=your-smtp-password
 TODO_SMTP_FROM=todo@example.com
 ```
 
-如果没有配置 SMTP，重置验证码和链接会写入服务日志，便于个人测试：
+`TODO_PUBLIC_BASE_URL` 是重置链接的唯一来源，必须是用户实际访问的 `http://` 或 `https://` 地址。服务不会信任请求的 `Host` 或 `X-Forwarded-Proto` 头来拼接重置链接；未配置公开地址时，邮件只包含验证码。未配置 SMTP 时不会发送邮件，也不会把验证码、token 或完整链接写入日志。
+
+重置验证码以摘要形式保存；同一凭据连续失败 5 次后失效。重置成功会作废该账号其它重置凭据并递增会话版本，因此旧登录 token 会立即失效，需要使用新密码重新登录。
+
+可以通过脱敏日志确认请求是否到达服务：
 
 ```bash
 journalctl -u todo-sync -n 80 --no-pager
@@ -102,6 +107,30 @@ TODO_SMTP_USER=your@qq.com
 TODO_SMTP_PASSWORD=your-qq-mail-smtp-authorization-code
 TODO_SMTP_FROM=your@qq.com
 ```
+
+## Codex 计划交接
+
+“Codex 计划交接”把对话中形成的日计划转成可预览、可确认、可重复执行的正式待办。默认每日容量为 120 分钟；预览不会写数据库，超过容量或遇到已完成、已删除、已归档任务时会阻止确认。跨日未完成项只作为顺延候选，只有下一日计划显式复用相同 `sourceKey` 才关联原待办。
+
+网页每行使用以下格式：
+
+```text
+sourceKey | HH:MM | minutes | urgency | title | note
+route-map | 19:00 | 30 | 2 | 建立统一路线图 | 输出路线图草稿
+```
+
+- `sourceKey` 在同一来源内保持稳定；已关闭工作若要作为新任务重新开始，必须使用新 key。
+- `HH:MM` 可以留空，表示未指定建议时段；`minutes` 为 5–480；`urgency` 为 0–3。
+- 建议时段和预计分钟只保存在日计划中，不会被当成 todo 的 `dueAt`。
+- 修改表单后必须重新预览，才能点击“确认应用”；“复制给 Codex”只复制已清洗的计划和任务状态。
+
+认证后的 API 为：
+
+- `POST /api/planning/codex/preview`：无副作用地校验、计算容量和逐项差异。
+- `POST /api/planning/codex/apply`：在事务内重新预览并幂等应用。
+- `GET /api/planning/codex?date=YYYY-MM-DD&source=codex`：读取当前计划、顺延候选和下一次对话上下文。
+
+完整载荷、冲突码和验收步骤见 [`specs/006-codex-plan-handoff/contracts/codex-plan-handoff-api.md`](specs/006-codex-plan-handoff/contracts/codex-plan-handoff-api.md) 与 [`specs/006-codex-plan-handoff/quickstart.md`](specs/006-codex-plan-handoff/quickstart.md)。
 
 ## AI 代办整理
 

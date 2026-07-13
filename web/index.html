@@ -318,6 +318,44 @@
             </div>
             <div id="recordList" class="record-list"></div>
           </section>
+          <section class="panel codex-plan-panel">
+            <div class="panel-title">Codex 计划交接</div>
+            <div class="card-sub">粘贴受控格式的日计划，先预览变化，再确认刷新正式待办。建议时段不会被当作截止时间。</div>
+            <div class="codex-plan-meta">
+              <label class="field">
+                <span>计划日期</span>
+                <input id="codexPlanDate" type="date" />
+              </label>
+              <label class="field">
+                <span>修订号</span>
+                <input id="codexPlanRevision" type="text" maxlength="64" placeholder="例如：2026-07-13-v1" />
+              </label>
+              <label class="field">
+                <span>当天容量（分钟）</span>
+                <input id="codexPlanCapacity" type="number" min="30" max="720" step="5" value="120" />
+              </label>
+            </div>
+            <div id="codexPlanBaseRevision" class="codex-plan-base">当前基线：读取中</div>
+            <label class="field codex-plan-lines-field">
+              <span>受控行输入</span>
+              <textarea id="codexPlanLines" rows="7" spellcheck="false" aria-describedby="codexPlanFormat" placeholder="route-map | 19:00 | 30 | 2 | 建立统一路线图 | 输出路线图草稿"></textarea>
+            </label>
+            <div id="codexPlanFormat" class="codex-plan-format"><code>sourceKey | HH:MM | minutes | urgency | title | note</code>，每行一项，note 可留空。</div>
+            <div class="codex-plan-actions">
+              <button id="btnCodexPlanPreview" class="btn btn-secondary" type="button">预览变化</button>
+              <button id="btnCodexPlanApply" class="btn btn-primary" type="button" disabled>确认应用</button>
+              <button id="btnCodexPlanLoad" class="btn btn-ghost" type="button">读取当前计划</button>
+            </div>
+            <div id="codexPlanMsg" class="msg" aria-live="polite"></div>
+            <div id="codexPlanPreview" class="codex-plan-result hidden" aria-live="polite"></div>
+            <div class="codex-current-head">
+              <strong>当前计划</strong>
+              <button id="btnCopyCodexContext" class="btn btn-ghost btn-mini" type="button" disabled>复制给 Codex</button>
+            </div>
+            <div id="codexCurrentPlan" class="codex-plan-result" aria-live="polite">
+              <div class="msg">尚未读取当前计划。</div>
+            </div>
+          </section>
           <section class="panel daily-plan-panel">
             <div class="panel-title">计划与复盘</div>
             <div class="card-sub">查看今日、本周、过期任务，必要时批量延期，并生成最近 7 天复盘。</div>
